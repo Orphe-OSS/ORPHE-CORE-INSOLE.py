@@ -10,7 +10,11 @@ from __future__ import annotations
 
 import math
 import struct
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from .firmware import InsoleHardwareRevision
 
 PRESSURE_SENSOR_COUNT = 6
 PRESSURE_CALIBRATION_NOTIFY_HEADER = 0x39
@@ -108,3 +112,124 @@ def pressure_to_newton(adc_raw: float, calibration: PressureCalibration | None) 
     if calibration is not None and not calibration.is_placeholder:
         return apply_pressure_calibration(calibration, adc_raw)
     return legacy_pressure_to_newton(adc_raw)
+
+
+# ── 圧力センサーの配置 ────────────────────────────────────────────
+# ハードウェア版（firmware.insole_hardware_revision() で判定）ごとに ch4・ch5 の位置が違う。
+#   INSL1.0: ④ 中足部中央・⑤ 中足部外側
+#   INSL1.1: ④ 小趾球（外側中足部）・⑤ 外側土踏まず
+# 座標は JS SDK（ORPHE-CORE-INSOLE.js の insole-utils）と同じ値。
+
+
+@dataclass(frozen=True)
+class PressureSensorPoint:
+    """
+    圧力センサー 1 点の足ローカル座標（右足基準）
+
+    Attributes:
+        x: 内外方向（+ が ch1 側 = 右足の内側）。足長を約 1 とする無次元
+        y: 前後方向（+ がつま先側）。足長の中央が 0
+        label: P0〜P5（ch1〜6）
+    """
+
+    x: float
+    y: float
+    label: str
+
+
+@dataclass(frozen=True)
+class PressureSensorLabel:
+    """
+    圧力センサー 1 点の呼び名
+
+    Attributes:
+        key: 英語の識別名（Dart SDK のフィールド名と同じ部位名）
+        ja: 日本語の部位名
+        en: 英語の部位名
+    """
+
+    key: str
+    ja: str
+    en: str
+
+
+# INSL1.0 のインソール画像上のマーカー座標（0..1 の画像比率・実機採寸値）
+SENSOR_LAYOUT_IMAGE_INSL1_0: tuple[PressureSensorPoint, ...] = (
+    PressureSensorPoint(0.7596, 0.1680, 'P0'),
+    PressureSensorPoint(0.7513, 0.3320, 'P1'),
+    PressureSensorPoint(0.4024, 0.2210, 'P2'),
+    PressureSensorPoint(0.5245, 0.3483, 'P3'),
+    PressureSensorPoint(0.2884, 0.3681, 'P4'),
+    PressureSensorPoint(0.5552, 0.8206, 'P5'),
+)
+
+# 画像比率 → 足ローカル座標の変換係数
+_FOOT_LOCAL_X_RANGE = 0.58
+_FOOT_LOCAL_Y_RANGE = 0.9
+
+# INSL1.0（旧配置）の足ローカル座標（右足基準）
+SENSOR_LAYOUT_INSL1_0: tuple[PressureSensorPoint, ...] = tuple(
+    PressureSensorPoint((p.x - 0.5) * _FOOT_LOCAL_X_RANGE, (0.5 - p.y) * _FOOT_LOCAL_Y_RANGE, p.label)
+    for p in SENSOR_LAYOUT_IMAGE_INSL1_0
+)
+
+# INSL1.1 の配置表の基準になったインソールの長さ [mm]（対象サイズ 23.5–24.5cm）
+_INSL1_1_REFERENCE_LENGTH_MM = 240
+
+# INSL1.1（新配置）のセンサー座標 [mm]（原点はかかと端の中心、+x が ch1 側）
+_SENSOR_POSITIONS_MM_INSL1_1: tuple[PressureSensorPoint, ...] = (
+    PressureSensorPoint(16, 209, 'P0'),
+    PressureSensorPoint(17, 168, 'P1'),
+    PressureSensorPoint(-21, 197, 'P2'),
+    PressureSensorPoint(-34, 155, 'P3'),
+    PressureSensorPoint(-27, 98, 'P4'),
+    PressureSensorPoint(-3, 39, 'P5'),
+)
+
+# INSL1.1（新配置）の足ローカル座標（右足基準。SENSOR_LAYOUT_INSL1_0 と同じ向き・スケール）
+SENSOR_LAYOUT_INSL1_1: tuple[PressureSensorPoint, ...] = tuple(
+    PressureSensorPoint(p.x / _INSL1_1_REFERENCE_LENGTH_MM,
+                        (p.y - _INSL1_1_REFERENCE_LENGTH_MM / 2) / _INSL1_1_REFERENCE_LENGTH_MM, p.label)
+    for p in _SENSOR_POSITIONS_MM_INSL1_1
+)
+
+# 既定の配置（INSL1.1。右足基準）。INSL1.0 の個体には SENSOR_LAYOUT_INSL1_0（または sensor_layout_for()）を使う
+SENSOR_LAYOUT = SENSOR_LAYOUT_INSL1_1
+
+# INSL1.0（旧配置）の ch1〜6 の呼び名
+PRESSURE_SENSOR_LABELS_INSL1_0: tuple[PressureSensorLabel, ...] = (
+    PressureSensorLabel('toeInside', 'つま先内側', 'Toe (medial)'),
+    PressureSensorLabel('midInside', '母趾球', 'Ball (medial)'),
+    PressureSensorLabel('toeOutside', 'つま先外側', 'Toe (lateral)'),
+    PressureSensorLabel('center', '中足部中央', 'Midfoot (center)'),
+    PressureSensorLabel('midOutside', '中足部外側', 'Midfoot (lateral)'),
+    PressureSensorLabel('heel', '踵', 'Heel'),
+)
+
+# INSL1.1（新配置）の ch1〜6 の呼び名
+PRESSURE_SENSOR_LABELS_INSL1_1: tuple[PressureSensorLabel, ...] = (
+    PressureSensorLabel('toeInside', 'つま先内側', 'Toe (medial)'),
+    PressureSensorLabel('midInside', '母趾球', 'Ball (medial)'),
+    PressureSensorLabel('toeOutside', 'つま先外側', 'Toe (lateral)'),
+    PressureSensorLabel('midOutside', '小趾球', 'Ball (lateral)'),
+    PressureSensorLabel('archOutside', '土踏まず外側', 'Arch (lateral)'),
+    PressureSensorLabel('heel', '踵', 'Heel'),
+)
+
+
+def sensor_layout_for(revision: InsoleHardwareRevision) -> tuple[PressureSensorPoint, ...]:
+    """ハードウェア版に合ったセンサー座標（右足基準）を返す"""
+    return SENSOR_LAYOUT_INSL1_0 if revision == 'INSL1.0' else SENSOR_LAYOUT_INSL1_1
+
+
+def pressure_sensor_labels_for(revision: InsoleHardwareRevision) -> tuple[PressureSensorLabel, ...]:
+    """ハードウェア版に合った ch1〜6 の呼び名を返す"""
+    return PRESSURE_SENSOR_LABELS_INSL1_0 if revision == 'INSL1.0' else PRESSURE_SENSOR_LABELS_INSL1_1
+
+
+def mirror_for_side(layout: Sequence[PressureSensorPoint],
+                    side: Literal['left', 'right']) -> tuple[PressureSensorPoint, ...]:
+    """配置は右足基準なので、左足なら x を反転した新しいタプルを返す（元の値は変えない）"""
+    if side == 'left':
+        return tuple(replace(p, x=-p.x) for p in layout)
+    return tuple(layout)

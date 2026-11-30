@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
 FIRMWARE_NAME_BYTE_LENGTH = 23
 BUILD_ID_LENGTH = 15
@@ -77,3 +79,68 @@ INSOLE_PRESSURE_CALIBRATION_MIN_RELEASE_DATE = 20260428
 def supports_pressure_calibration(firmware: FirmwareInfo | None) -> bool:
     """INSOLE の校正係数を読み出せる FW か（FW 情報が無ければ False）"""
     return firmware is not None and firmware.release_date >= INSOLE_PRESSURE_CALIBRATION_MIN_RELEASE_DATE
+
+
+# ── INSOLE のハードウェア版（圧力センサーの配置） ─────────────────────
+# INSL1.0: 旧配置（④ 中足部中央・⑤ 中足部外側）
+# INSL1.1: 新配置（④ 小趾球・⑤ 外側土踏まず）
+InsoleHardwareRevision = Literal['INSL1.0', 'INSL1.1']
+
+# INSOLE の FW を表す buildId の目印
+INSOLE_BUILD_ID_MARKER = 'INSL'
+
+# INSL1.1 とみなす FW バージョン（major, minor）= INSL-1-0001
+INSL1_1_FIRMWARE_VERSION: tuple[int, int] = (1, 1)
+
+# バージョンだけでは INSL1.0 に見えるが、INSL1.1 として扱う FW（major, minor, release_date, patch）。
+# O-L4R5-35xx-BC-INSL-1-0000-20260622-01
+INSL1_1_FIRMWARE_EXCEPTIONS: tuple[tuple[int, int, int, int], ...] = ((1, 0, 20260622, 1),)
+
+
+def insole_hardware_revision(firmware: FirmwareInfo | None) -> InsoleHardwareRevision:
+    """
+    FW 情報から INSOLE のハードウェア版（圧力センサーの配置）を判定する
+
+    `INSL-1-0001` と例外の 1 件（`INSL-1-0000-20260622-01`）が INSL1.1、それ以外と FW 不明は INSL1.0。
+    """
+    if firmware is None or INSOLE_BUILD_ID_MARKER not in firmware.build_id.replace('-', ''):
+        return 'INSL1.0'
+    if (firmware.major, firmware.minor) == INSL1_1_FIRMWARE_VERSION:
+        return 'INSL1.1'
+    key = (firmware.major, firmware.minor, firmware.release_date, firmware.patch)
+    return 'INSL1.1' if key in INSL1_1_FIRMWARE_EXCEPTIONS else 'INSL1.0'
+
+
+_FIRMWARE_DATE_PATTERN = re.compile(r'^(\d{4})(\d{2})(\d{2})$')
+
+
+def encode_firmware_name(name: str) -> bytes:
+    """
+    FW 名（`<buildId>-<major>-<minor>-<YYYYMMDD>-<patch>`）から GET_FW_NAME の値を作る
+
+    buildId 部のハイフンは除く（`O-L4R5-35xx-BC-INSL-1-0001-20261005-01` と
+    `OL4R535xxBCINSL-1-0001-20261005-01` は同じ）。テストや擬似デバイスで使う。
+
+    Raises:
+        ValueError: 形式が違う・buildId が 15 文字を超える・日付が不正な場合
+    """
+    parts = name.strip().split('-')
+    if len(parts) < 5:
+        raise ValueError(f"Invalid firmware name: {name}")
+    major_text, minor_text, date_text, patch_text = parts[-4:]
+    build_id = ''.join(parts[:-4])
+    date_match = _FIRMWARE_DATE_PATTERN.match(date_text)
+    if (not build_id or len(build_id) > BUILD_ID_LENGTH
+            or any(not 0x20 <= ord(c) <= 0x7E for c in build_id)
+            or not (major_text.isdigit() and minor_text.isdigit() and patch_text.isdigit())
+            or date_match is None):
+        raise ValueError(f"Invalid firmware name: {name}")
+    major, minor, patch = int(major_text), int(minor_text), int(patch_text)
+    if major > 0xFF or patch > 0xFF or minor > 0xFFFF:
+        raise ValueError(f"Invalid firmware name: {name}")
+    year, month, day = (int(g) for g in date_match.groups())
+    data = (build_id.encode('ascii').ljust(BUILD_ID_LENGTH, b'\0') + bytes([major]) + minor.to_bytes(2, 'big')
+            + year.to_bytes(2, 'big') + bytes([month, day, patch]))
+    if decode_firmware_info(data) is None:
+        raise ValueError(f"Invalid firmware name (date): {name}")
+    return data
