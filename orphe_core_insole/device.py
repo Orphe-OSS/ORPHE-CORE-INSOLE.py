@@ -19,15 +19,25 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from .data import PressureData, StepCount
-from .firmware import FirmwareInfo, decode_firmware_info, supports_pressure_calibration
+from .firmware import (
+    FirmwareInfo,
+    InsoleHardwareRevision,
+    decode_firmware_info,
+    insole_hardware_revision,
+    supports_pressure_calibration,
+)
 from .packets import parse_step_analysis
 from .pressure import (
     PRESSURE_SENSOR_COUNT,
     PressureCalibration,
+    PressureSensorLabel,
+    PressureSensorPoint,
     decode_pressure_calibration,
     encode_pressure_calibration_request,
     is_pressure_calibration_packet,
+    pressure_sensor_labels_for,
     pressure_to_newton,
+    sensor_layout_for,
 )
 from .profiles import core as core_protocol
 from .profiles import insole as insole_protocol
@@ -163,6 +173,9 @@ class OrpheCoreInsole:
         self.streaming_mode: int | None = None
         # read_firmware_info() で読んだファームウェア情報
         self.firmware: FirmwareInfo | None = None
+        # INSOLE のハードウェア版（圧力センサーの配置）。read_firmware_info() で FW から決まる。
+        # 読む前と CORE では None。FW が読めない古い個体は 'INSL1.0'
+        self.hardware_revision: InsoleHardwareRevision | None = None
         # SENSOR_VALUES の notify を購読しているか
         self.sensor_values_notifying = False
         # notify を横取りする関数（キャラクタリスティックの UUID → 関数。FIFO 収録・歩行解析で使う）
@@ -375,6 +388,9 @@ class OrpheCoreInsole:
         """
         ファームウェア情報を読む。読んだ値は self.firmware にも保存する
 
+        INSOLE では FW からハードウェア版（圧力センサーの配置）も判定し、self.hardware_revision に入れる。
+        connect() は FW を読まないので、配置を使うときはこれを先に呼ぶ。
+
         Returns:
             FirmwareInfo。キャラクタリスティックが無い・形式が違う FW では None
         """
@@ -384,7 +400,21 @@ class OrpheCoreInsole:
         except Exception:  # noqa: BLE001 (古い FW にはキャラクタリスティックが無い)
             data = b''
         self.firmware = decode_firmware_info(data)
+        if self.kind == 'insole':
+            self.hardware_revision = insole_hardware_revision(self.firmware)
+            self._log(f"圧力配置: {self.hardware_revision}（FW {self.firmware.name if self.firmware else '不明'}）")
         return self.firmware
+
+    @property
+    def sensor_layout(self) -> tuple[PressureSensorPoint, ...] | None:
+        """hardware_revision に合った圧力センサーの座標（右足基準）。read_firmware_info() 前と CORE では None"""
+        return sensor_layout_for(self.hardware_revision) if self.hardware_revision else None
+
+    @property
+    def pressure_sensor_labels(self) -> tuple[PressureSensorLabel, ...] | None:
+        """hardware_revision に合った ch1〜6 の呼び名。read_firmware_info() 前と CORE では None"""
+        return pressure_sensor_labels_for(self.hardware_revision) if self.hardware_revision else None
+
 
     # ── 時刻 ─────────────────────────────────────────────────
 

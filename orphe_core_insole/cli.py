@@ -99,6 +99,14 @@ def frame_row(frame: SensorFrame, device: OrpheCoreInsole) -> list[Any]:
     ]
 
 
+def describe_pressure_layout(device: OrpheCoreInsole) -> str:
+    """圧力センサーの配置（ハードウェア版と ④⑤ の位置）を表示用の文字列にする（INSOLE）"""
+    labels = device.pressure_sensor_labels
+    if device.hardware_revision is None or labels is None:
+        return '-'
+    return f"{device.hardware_revision}（④ {labels[3].ja}・⑤ {labels[4].ja}）"
+
+
 def describe_calibrations(calibrations: list | None) -> list[str]:
     """read_pressure_calibrations() の結果を表示用の行にする"""
     if calibrations is None:
@@ -228,6 +236,7 @@ async def cmd_info(args: argparse.Namespace) -> int:
         print(f"Firmware: {firmware.name if firmware else '-'}")
         await device.print_device_information()
         if device.kind == 'insole':
+            print(f"Pressure layout: {describe_pressure_layout(device)}")
             print("Pressure calibration:")
             for line in describe_calibrations(await device.read_pressure_calibrations()):
                 print(f"  {line}")
@@ -646,6 +655,7 @@ async def cmd_check(args: argparse.Namespace) -> int:
         di = await device.read_device_information()
         runner.add('PASS', 'device information の読み出し', f"battery={di.battery}")
         if device.kind == 'insole':
+            runner.add('INFO', '圧力センサーの配置', describe_pressure_layout(device))
             calibrations = await device.read_pressure_calibrations()
             runner.add('INFO', '圧力校正係数', ' / '.join(describe_calibrations(calibrations)))
 

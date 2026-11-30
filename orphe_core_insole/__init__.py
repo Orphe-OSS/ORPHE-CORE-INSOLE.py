@@ -25,7 +25,19 @@ from .data import (
 )
 from .device import EVENTS, OrpheCoreInsole, ScanResult, UnsupportedOperationError
 from .fifo import FifoRecorder, FifoSample, FifoTiming
-from .firmware import FirmwareInfo
+from .firmware import FirmwareInfo, InsoleHardwareRevision, insole_hardware_revision
+from .pressure import (
+    PRESSURE_SENSOR_LABELS_INSL1_0,
+    PRESSURE_SENSOR_LABELS_INSL1_1,
+    SENSOR_LAYOUT,
+    SENSOR_LAYOUT_INSL1_0,
+    SENSOR_LAYOUT_INSL1_1,
+    PressureSensorLabel,
+    PressureSensorPoint,
+    mirror_for_side,
+    pressure_sensor_labels_for,
+    sensor_layout_for,
+)
 from .gait import GaitMotionPacket, GaitRow, InsoleGait
 from .packets import SensorFrame, SensorValuesPacket, parse_step_analysis
 from .profiles import (
@@ -63,6 +75,11 @@ __all__ = [
     'CHARACTERISTIC_STEP_ANALYSIS_UUID',
     'EVENTS',
     'GYRO_RANGES',
+    'PRESSURE_SENSOR_LABELS_INSL1_0',
+    'PRESSURE_SENSOR_LABELS_INSL1_1',
+    'SENSOR_LAYOUT',
+    'SENSOR_LAYOUT_INSL1_0',
+    'SENSOR_LAYOUT_INSL1_1',
     'SERVICE_ORPHE_INFORMATION_UUID',
     'SERVICE_OTHER_UUID',
     'AccData',
@@ -82,9 +99,12 @@ __all__ = [
     'GyroData',
     'InsoleDeviceInformation',
     'InsoleGait',
+    'InsoleHardwareRevision',
     'InsoleProfile',
     'OrpheCoreInsole',
     'PressureData',
+    'PressureSensorLabel',
+    'PressureSensorPoint',
     'PronationData',
     'QuatData',
     'QuatDistanceData',
@@ -99,6 +119,10 @@ __all__ = [
     'auto_profile',
     'core_profile',
     'detect_device_kind',
+    'insole_hardware_revision',
     'insole_profile',
+    'mirror_for_side',
     'parse_step_analysis',
+    'pressure_sensor_labels_for',
+    'sensor_layout_for',
 ]

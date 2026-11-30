@@ -183,6 +183,37 @@ device.on('converted_pressure', lambda pressure: print(pressure.values))  # [N]
 await device.start_sensor_values_notification()
 ```
 
+### 圧力センサーの配置（INSOLE）
+
+ハードウェア版によって、ch4・ch5 の位置が違います。`pressure.values[0..5]` は、どちらの版でも ch1〜6 の順に並びます。
+
+| ch | INSL1.0（旧配置） | INSL1.1（新配置） |
+|---|---|---|
+| 1 | つま先内側 `toeInside` | つま先内側 `toeInside` |
+| 2 | 母趾球 `midInside` | 母趾球 `midInside` |
+| 3 | つま先外側 `toeOutside` | つま先外側 `toeOutside` |
+| 4 | 中足部中央 `center` | 小趾球 `midOutside` |
+| 5 | 中足部外側 `midOutside` | 土踏まず外側 `archOutside` |
+| 6 | 踵 `heel` | 踵 `heel` |
+
+版は FW 名から判定します。ルールは JS SDK と同じです。
+- `INSL-1-0001` の FW は INSL1.1 です。
+- 例外として、`O-L4R5-35xx-BC-INSL-1-0000-20260622-01` も INSL1.1 です。
+- それ以外の FW と、FW が読めない古い個体は INSL1.0 です。
+
+`connect()` は FW を読みません。配置を使う前に `read_firmware_info()` を呼んでください。
+
+```python
+await device.read_firmware_info()
+print(device.hardware_revision)              # 'INSL1.0' / 'INSL1.1'（読む前と CORE では None）
+print([label.ja for label in device.pressure_sensor_labels])
+layout = device.sensor_layout                # 足ローカル座標（右足基準）。左足は mirror_for_side(layout, 'left')
+```
+
+FW を介さずに使う場合は、`insole_hardware_revision(firmware)`、`sensor_layout_for(revision)`、`pressure_sensor_labels_for(revision)` を呼びます。定数 `SENSOR_LAYOUT_INSL1_0` / `SENSOR_LAYOUT_INSL1_1` を直接使うこともできます。
+- `SENSOR_LAYOUT` の既定は INSL1.1 です。
+- 座標は、x が内外方向（+ が ch1 側）、y が前後方向（+ がつま先、足長の中央が 0）で、足長を約 1 とする無次元の値です。
+
 ### スキャン
 
 ```python
