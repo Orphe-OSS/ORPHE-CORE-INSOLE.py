@@ -19,6 +19,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
+from .advertisement import (
+    InsoleAdvertisement,
+    advertisement_fields,
+    advertises_orphe_service,
+    decode_insole_advertisement,
+)
 from .data import PressureData, StepCount
 from .firmware import (
     FirmwareInfo,
@@ -43,7 +49,7 @@ from .pressure import (
 )
 from .profiles import core as core_protocol
 from .profiles import insole as insole_protocol
-from .profiles.auto import AutoProfile
+from .profiles.auto import AutoProfile, detect_device_kind
 from .profiles.base import DeviceInformation, DeviceProfile, acc_range_index, gyro_range_index
 from .time_sync import (
     DEFAULT_TIME_SYNC_SAMPLES,
@@ -123,6 +129,7 @@ class ScanResult:
         rssi: 受信強度
         kind: 'core' / 'insole'。ORPHE のデバイスでなければ None
         device: bleak の BLEDevice
+        advertisement: INSOLE のアドバタイズから読んだ状態（バッテリー・取付位置・FW 版）。無ければ None
     """
 
     name: str | None
@@ -130,6 +137,24 @@ class ScanResult:
     rssi: int | None
     kind: str | None
     device: Any
+    advertisement: InsoleAdvertisement | None = None
+
+
+def advertised_device_kind(name: str | None, adv: Any) -> str | None:
+    """
+    スキャン結果が ORPHE のどちらのデバイスか。ORPHE のデバイスでなければ None
+
+    名前が INS で始まれば INSOLE、CR- を含めば CORE。名前で決まらなくても ORPHE の service UUID を
+    アドバタイズしていれば CORE とみなす（JS SDK の選択ダイアログと同じ扱い）。
+    """
+    if name is not None and name.startswith('INS'):
+        return 'insole'
+    if name is not None and 'CR-' in name:
+        return 'core'
+    _, service_uuids = advertisement_fields(adv)
+    if advertises_orphe_service(service_uuids):
+        return detect_device_kind(name)
+    return None
 
 
 class OrpheCoreInsole:
@@ -162,6 +187,8 @@ class OrpheCoreInsole:
         # 接続したデバイスの名前とアドレス
         self.name: str | None = None
         self.address: str | None = None
+        # 接続したときの INSOLE のアドバタイズ（バッテリー・取付位置・FW 版）。CORE・無ければ None
+        self.advertisement: InsoleAdvertisement | None = None
         self.device_information: Any = None
         self.serial_number_prev = 0
         self.step_count = StepCount()
@@ -241,18 +268,25 @@ class OrpheCoreInsole:
             timeout: スキャン時間[s]
             all_devices: True なら ORPHE 以外のデバイスも返す
         """
-        auto = AutoProfile()
         results = []
         for device, adv in (await self._discover(timeout)).values():
-            if not all_devices and not self._requested_profile.matches_name(device.name):
+            kind = advertised_device_kind(device.name, adv)
+            if not all_devices and not self._is_target(device.name, kind):
                 continue
-            kind = None
-            if auto.core.matches_name(device.name):
-                kind = 'core'
-            elif auto.insole.matches_name(device.name):
-                kind = 'insole'
-            results.append(ScanResult(device.name, device.address, adv.rssi, kind, device))
+            manufacturer_data, _ = advertisement_fields(adv)
+            advertisement = decode_insole_advertisement(manufacturer_data) if kind == 'insole' else None
+            results.append(ScanResult(device.name, device.address, getattr(adv, 'rssi', None), kind, device,
+                                      advertisement))
         return results
+
+    def _is_target(self, name: str | None, kind: str | None) -> bool:
+        """スキャン結果が、接続しようとしているプロファイルに合うか（名前か、ORPHE の service UUID で判定した種別）"""
+        if self._requested_profile.matches_name(name):
+            return True
+        if kind is None:
+            return False
+        requested = self._requested_profile.kind
+        return requested == 'auto' or requested == kind
 
     async def connect(self, address: str | None = None,
                       timeout: float = DEFAULT_SCAN_TIMEOUT_SEC) -> bool:
@@ -260,21 +294,22 @@ class OrpheCoreInsole:
         スキャンしてデバイスに接続する
 
         Args:
-            address: 接続するデバイスのアドレス。省略するとプロファイルに合う名前の
-                最初に見つかったデバイスに接続する（CORE は CR-*、INSOLE は INS*）
+            address: 接続するデバイスのアドレス。省略するとプロファイルに合う最初に見つかったデバイスに接続する
+                （CORE は CR-* か ORPHE の service UUID をアドバタイズするデバイス、INSOLE は INS*）
             timeout: スキャン時間[s]
         Returns:
             接続できたら True
         """
         self._log(f"Scanning for {self._requested_profile.label} BLE device...[address specified: {address}]")
         target = None
-        for device, _adv in (await self._discover(timeout)).values():
+        target_adv = None
+        for device, adv in (await self._discover(timeout)).values():
             if address is not None:
                 if device.address == address:
-                    target = device
+                    target, target_adv = device, adv
                     break
-            elif self._requested_profile.matches_name(device.name):
-                target = device
+            elif self._is_target(device.name, advertised_device_kind(device.name, adv)):
+                target, target_adv = device, adv
                 break
 
         if target is None:
@@ -287,6 +322,9 @@ class OrpheCoreInsole:
 
         self.name = target.name
         self.address = target.address
+        manufacturer_data, _ = advertisement_fields(target_adv)
+        self.advertisement = (decode_insole_advertisement(manufacturer_data)
+                              if self.profile.kind == 'insole' else None)
         self._connection_generation += 1
         self.pressure_calibrations = None
         self.client = self._client_factory(target)

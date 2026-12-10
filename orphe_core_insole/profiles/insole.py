@@ -210,7 +210,7 @@ class InsoleProfile:
     lost_data_headers = frozenset({HEADER_QUAT_GYRO_ACC, HEADER_GYRO_ACC_PRESS, HEADER_QUAT_GYRO_ACC_PRESS})
 
     def matches_name(self, name: str | None) -> bool:
-        return name is not None and "INS" in name
+        return name is not None and name.startswith("INS")
 
     def parse_device_information(self, data: bytes | bytearray) -> InsoleDeviceInformation:
         return InsoleDeviceInformation(data)
