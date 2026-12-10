@@ -13,6 +13,8 @@ from orphe_core_insole.pressure import (
     apply_pressure_calibration,
     decode_pressure_calibration,
     encode_pressure_calibration_request,
+    DEFAULT_PRESSURE_THRESHOLD_RAW,
+    default_pressure_to_newton,
     legacy_pressure_to_newton,
     pressure_to_newton,
 )
@@ -44,15 +46,30 @@ class TestConversion(unittest.TestCase):
         self.assertEqual(apply_pressure_calibration(PressureCalibration(0, (1.0, 1e6, 0.0)), x), 0)   # 無限大は 0
         self.assertEqual(apply_pressure_calibration(PressureCalibration(2, (1.0,) * 5), x), 0)       # 未知の式
 
-    def test_legacy_and_fallback(self):
+    def test_default_formula(self):
+        # JS SDK v0.4.0（defaultPressureToNewton）と同じ: ADC 生値 x で 2.77942·exp(0.00235·x) + 4.14411
+        self.assertEqual(default_pressure_to_newton(DEFAULT_PRESSURE_THRESHOLD_RAW), 0)
+        self.assertEqual(default_pressure_to_newton(-1), 0)
+        self.assertEqual(default_pressure_to_newton(math.nan), 0)
+        self.assertAlmostEqual(default_pressure_to_newton(1000), 2.77942 * math.exp(0.00235 * 1000) + 4.14411)
+        self.assertAlmostEqual(default_pressure_to_newton(241, 5), 2.77942 * math.exp(0.00235 * 241) + 4.14411)
+        self.assertEqual(default_pressure_to_newton(1000, 6), 0)  # 範囲外の ch
+
+    def test_legacy_formula_is_kept(self):
         self.assertEqual(legacy_pressure_to_newton(297), 0)  # 239.3mV 以下は 0
         mv = 2000 * 3.3 / 4096 * 1000
         self.assertAlmostEqual(legacy_pressure_to_newton(2000), 2.77942 * math.exp(2.08348e-3 * mv) + 4.14411)
+
+    def test_fallback(self):
         placeholder = PressureCalibration(0, (1.0,) * 5)
         self.assertTrue(placeholder.is_placeholder)
-        self.assertEqual(pressure_to_newton(2000, placeholder), legacy_pressure_to_newton(2000))
-        self.assertEqual(pressure_to_newton(2000, None), legacy_pressure_to_newton(2000))
+        self.assertEqual(pressure_to_newton(2000, placeholder, 0), default_pressure_to_newton(2000))
+        self.assertEqual(pressure_to_newton(2000, None), default_pressure_to_newton(2000))
         self.assertEqual(pressure_to_newton(2000, POLY), apply_pressure_calibration(POLY, 2000))
+        # 換算結果が非有限（オーバーフロー・未知の式）なら既定式、負なら 0
+        self.assertEqual(pressure_to_newton(2000, PressureCalibration(0, (1.0, 1e6, 0.0))), default_pressure_to_newton(2000))
+        self.assertEqual(pressure_to_newton(2000, PressureCalibration(2, (1.0,) * 5)), default_pressure_to_newton(2000))
+        self.assertEqual(pressure_to_newton(2000, PressureCalibration(0, (-5.0, 0.0, 1.0))), 0)
 
 
 async def connect(kind='insole', client_class=SimulatedClient, **options):
@@ -93,11 +110,45 @@ class TestRead(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(device.pressure_calibrations[0], POLY)
         self.assertEqual([data[1] for _, data in client.writes if data[0] == 0x0D], [1, 4, 1])
 
-    async def test_no_response_channels_are_none(self):
+    async def test_no_response_on_all_channels_is_none(self):
         device, client = await connect(release_date=20260428, calibrations=None)
         result = await device.read_pressure_calibrations(timeout_sec=0.05, retries=2)
-        self.assertEqual(result, [None] * 6)
+        self.assertIsNone(result)
+        self.assertIsNone(device.pressure_calibrations)
         self.assertEqual(len(client.calibration_requests), 12)
+
+    async def test_concurrent_calls_share_one_read(self):
+        device, client = await connect(release_date=20260428, calibrations=CALIBRATIONS)
+        first, second = await asyncio.gather(device.read_pressure_calibrations(timeout_sec=0.2),
+                                             device.read_pressure_calibrations(timeout_sec=0.2))
+        self.assertIs(first, second)
+        self.assertEqual(client.calibration_requests, [0, 1, 2, 3, 4, 5])
+
+    async def test_write_error_does_not_raise(self):
+        device, client = await connect(release_date=20260428, calibrations=CALIBRATIONS)
+        original = client.write_gatt_char
+
+        async def write_gatt_char(uuid, data):
+            if data[0] == 0x10 and data[2] == 2:
+                raise OSError("write failed")
+            return await original(uuid, data)
+
+        client.write_gatt_char = write_gatt_char
+        result = await device.read_pressure_calibrations(timeout_sec=0.1, retries=1)
+        self.assertEqual(result, [POLY, None, None, POLY, None, EXP])
+
+    async def test_result_from_previous_connection_is_discarded(self):
+        device, client = await connect(release_date=20260428, calibrations=CALIBRATIONS)
+        original = client.write_gatt_char
+
+        async def write_gatt_char(uuid, data):
+            if data[0] == 0x10 and data[2] == 0:
+                device._connection_generation += 1  # 読み取り中に接続し直した
+            return await original(uuid, data)
+
+        client.write_gatt_char = write_gatt_char
+        await device.read_pressure_calibrations(timeout_sec=0.2)
+        self.assertIsNone(device.pressure_calibrations)
 
     async def test_old_or_unknown_firmware(self):
         for release_date in (20260427, None):
@@ -123,17 +174,17 @@ class TestConvertedPressure(unittest.IsolatedAsyncioTestCase):
         raw = (100, 2000, 1500, 3000, 400, 2500)
         device.handle_sensor_values(build_packet_56((16384, 0, 0, 0), (0, 0, 0), (0, 0, 0), raw, serial=7))
         self.assertEqual(len(received), 2)
-        expected = [pressure_to_newton(v, c) for v, c in zip(raw, device.pressure_calibrations)]
+        expected = [pressure_to_newton(v, c, i) for i, (v, c) in enumerate(zip(raw, device.pressure_calibrations))]
         self.assertEqual(received[0].values, expected)
         self.assertEqual((received[0].serial_number, received[1].packet_number), (7, 1))
 
-    async def test_without_calibrations_uses_legacy_formula(self):
+    async def test_without_calibrations_uses_default_formula(self):
         device, _ = await connect()
         await device.read_device_information()
         received = []
         device.on('converted_pressure', received.append)
         device.handle_sensor_values(build_packet_56((0, 0, 0, 0), (0, 0, 0), (0, 0, 0), (2000,) * 6))
-        self.assertEqual(received[0].values, [legacy_pressure_to_newton(2000)] * 6)
+        self.assertEqual(received[0].values, [default_pressure_to_newton(2000)] * 6)
 
 
 class TestFifoCsv(unittest.IsolatedAsyncioTestCase):

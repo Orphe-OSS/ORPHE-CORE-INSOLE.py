@@ -13,6 +13,7 @@ OrpheCoreInsole — ORPHE CORE / ORPHE INSOLE 共通の BLE 通信（bleak）
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -59,6 +60,8 @@ from .uuids import (
     CHARACTERISTIC_SENSOR_VALUES_UUID,
     CHARACTERISTIC_STEP_ANALYSIS_UUID,
 )
+
+logger = logging.getLogger(__name__)
 
 # on() で購読できるイベント
 SENSOR_EVENTS = ('acc', 'converted_acc', 'gyro', 'converted_gyro', 'pressure', 'converted_pressure', 'quat')
@@ -187,6 +190,10 @@ class OrpheCoreInsole:
         self._pending_calibrations: dict[int, asyncio.Future[PressureCalibration]] = {}
         # 校正係数を読む間だけ、センサー値のイベントを止める
         self._mute_sensor_events = False
+        # 読み取り中の校正係数（同時に呼ばれたら共有する）
+        self._calibration_task: asyncio.Future[list[PressureCalibration | None] | None] | None = None
+        # connect() のたびに増える。古い接続で読んだ校正係数を捨てるのに使う
+        self._connection_generation = 0
 
     # ── イベント ──────────────────────────────────────────────
 
@@ -280,6 +287,8 @@ class OrpheCoreInsole:
 
         self.name = target.name
         self.address = target.address
+        self._connection_generation += 1
+        self.pressure_calibrations = None
         self.client = self._client_factory(target)
         await self.client.connect()
         if not self.client.is_connected:
@@ -609,13 +618,39 @@ class OrpheCoreInsole:
         INSOLE の個体別圧力校正係数を 6ch ぶん読み、self.pressure_calibrations に保存する（INSOLE）
 
         FW が圧力を含む streaming mode（3 / 4）のときだけ応答するので、それ以外なら読む間だけ 4 にする。
-        応答が無い ch と、FW に値が書かれていない ch は None（その ch は固定式で換算する）。
+        応答が無い ch と、FW に値が書かれていない ch は None（その ch は既定式で換算する）。
+        読み終わるまで self.pressure_calibrations は前の値のまま。同時に呼ぶと 1 回の読み取りを共有する。
+        INSOLE 以外で呼んだとき以外は例外を出さない。
 
         Returns:
-            ch ごとの係数。FW が非対応（リリース日 20260428 より前）・FW 情報が読めないときは None
+            ch ごとの係数。FW が非対応（リリース日 20260428 より前）・FW 情報が読めない・
+            1ch も応答が無い・途中で失敗したときは None
         """
         self._require_kind('insole', 'read_pressure_calibrations')
-        self.pressure_calibrations = None
+        if self._calibration_task is None or self._calibration_task.done():
+            self._calibration_task = asyncio.ensure_future(
+                self._refetch_pressure_calibrations(timeout_sec, retries))
+        return await asyncio.shield(self._calibration_task)
+
+    async def _refetch_pressure_calibrations(self, timeout_sec: float,
+                                             retries: int) -> list[PressureCalibration | None] | None:
+        generation = self._connection_generation
+        try:
+            calibrations = await self._fetch_pressure_calibrations(timeout_sec, retries)
+        except Exception as exc:  # noqa: BLE001 — 取れなければ既定式で換算する
+            logger.warning("圧力校正: 取得に失敗しました。既定式で換算します: %s", exc)
+            calibrations = None
+        # 取得中に接続し直した（別の接続になった）なら、古い結果で上書きしない
+        if generation != self._connection_generation:
+            return self.pressure_calibrations
+        self.pressure_calibrations = calibrations
+        return calibrations
+
+    async def _fetch_pressure_calibrations(self, timeout_sec: float,
+                                           retries: int) -> list[PressureCalibration | None] | None:
+        if not self.is_connected():
+            logger.info("圧力校正: 未接続のため読みません。既定式で換算します")
+            return None
         firmware = self.firmware or await self.read_firmware_info()
         if not supports_pressure_calibration(firmware):
             return None
@@ -629,21 +664,34 @@ class OrpheCoreInsole:
             await self.start_sensor_values_notification()
         try:
             calibrations: list[PressureCalibration | None] = []
+            calibrated = placeholder = missing = 0
             for sensor_index in range(PRESSURE_SENSOR_COUNT):
                 received = None
                 for _ in range(retries):
                     received = await self._request_pressure_calibration(sensor_index, timeout_sec)
                     if received is not None:
                         break
-                calibrations.append(None if received is None or received.is_placeholder else received)
+                if received is None:
+                    missing += 1
+                    logger.info("圧力校正 ch%d: 応答なし（%d 回）。既定式で換算", sensor_index, retries)
+                    calibrations.append(None)
+                elif received.is_placeholder:
+                    placeholder += 1
+                    logger.info("圧力校正 ch%d: 未書込（func 0・係数すべて 1.0）。既定式で換算", sensor_index)
+                    calibrations.append(None)
+                else:
+                    calibrated += 1
+                    logger.info("圧力校正 ch%d: 個体別係数 %s", sensor_index, received)
+                    calibrations.append(received)
+            logger.info("圧力校正: 個体別係数 %dch / 未書込 %dch / 応答なし %dch", calibrated, placeholder, missing)
         finally:
             if started_notify:
                 await self.stop_sensor_values_notification()
                 self._mute_sensor_events = False
             if previous_mode is not None and previous_mode not in (3, 4):
                 await self.set_data_streaming_mode(previous_mode)
-        self.pressure_calibrations = calibrations
-        return calibrations
+        # 1ch も応答がなければ非対応・切断とみなす
+        return None if missing == PRESSURE_SENSOR_COUNT else calibrations
 
     async def _request_pressure_calibration(self, sensor_index: int, timeout_sec: float) -> PressureCalibration | None:
         future: asyncio.Future[PressureCalibration] = asyncio.get_running_loop().create_future()
@@ -652,6 +700,9 @@ class OrpheCoreInsole:
             await self.write_command(encode_pressure_calibration_request(sensor_index))
             return await asyncio.wait_for(future, timeout_sec)
         except asyncio.TimeoutError:
+            return None
+        except Exception as exc:  # noqa: BLE001 — 書けなかった ch は無応答と同じ扱い
+            logger.debug("圧力校正 ch%d: 要求を書けませんでした: %s", sensor_index, exc)
             return None
         finally:
             if self._pending_calibrations.get(sensor_index) is future:
@@ -670,12 +721,12 @@ class OrpheCoreInsole:
         """
         圧力の ADC 値を [N] にした PressureData を返す
 
-        read_pressure_calibrations() で読んだ係数がある ch はそれを使い、無い ch は固定式
-        （mV に直して c1·exp(c2·mV) + c3）で換算する。
+        read_pressure_calibrations() で読んだ係数がある ch はそれを使い、無い ch は全 ch 共通の既定式
+        （ADC 生値 x で 2.77942·exp(0.00235·x) + 4.14411、x ≤ 240 は 0）で換算する。
         """
         calibrations = self.pressure_calibrations
         converted = PressureData()
-        converted.values = [pressure_to_newton(raw, calibrations[i] if calibrations else None)
+        converted.values = [pressure_to_newton(raw, calibrations[i] if calibrations else None, i)
                             for i, raw in enumerate(pressure.values)]
         converted.timestamp = pressure.timestamp
         converted.serial_number = pressure.serial_number
