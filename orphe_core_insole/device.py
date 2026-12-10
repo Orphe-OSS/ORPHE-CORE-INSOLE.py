@@ -27,8 +27,10 @@ from .advertisement import (
 )
 from .data import PressureData, StepCount
 from .firmware import (
+    DeviceMode,
     FirmwareInfo,
     InsoleHardwareRevision,
+    available_modes,
     decode_firmware_info,
     insole_hardware_revision,
     supports_pressure_calibration,
@@ -228,6 +230,15 @@ class OrpheCoreInsole:
     def kind(self) -> str:
         """'core' / 'insole'。自動判別で接続前なら 'auto'"""
         return self.profile.kind
+
+    @property
+    def available_modes(self) -> tuple[DeviceMode, ...]:
+        """
+        このデバイスで使える取得モード（STREAMING_* / STEP_ANALYSIS / FIFO など）
+
+        read_firmware_info() で読んだ FW のリリース日で絞る。FW を読んでいなければ絞らない。接続前は空。
+        """
+        return available_modes(self.kind, self.firmware)
 
     def on(self, event: str, callback: Callable[..., Any]) -> Callable[[], None]:
         """
@@ -515,28 +526,51 @@ class OrpheCoreInsole:
         await self._write(core_protocol.build_led_write(is_on, pattern))
 
     async def set_led_brightness(self, brightness: int) -> None:
-        """LED の明るさを 0-255 で設定する（CORE）。ほかの設定は読み直した値のまま書き込む"""
+        """
+        LED の明るさを 0-255 で設定する（CORE）
+
+        ほかの設定は読み直した値のまま書き込む。取付位置は 0xFF（FW 側の現在値を変えない）で送る。
+        """
         self._require_kind('core', 'set_led_brightness')
         core_protocol.validate_led_brightness(brightness)
         di = await self.read_device_information()
-        await self._write(core_protocol.build_device_information_write(di, led=brightness))
+        profile = self._resolved_profile()
+        assert isinstance(profile, core_protocol.CoreProfile)
+        await self._write(profile.build_led_brightness_write(di, brightness))
 
     async def set_lr(self, lr: int) -> None:
-        """左右を 0 or 1 で設定する（CORE）"""
+        """左右を 0 or 1 で設定する（CORE）。足背の取付も指定するなら set_mount_position()"""
         self._require_kind('core', 'set_lr')
         core_protocol.validate_lr(lr)
         di = await self.read_device_information()
         await self._write(core_protocol.build_device_information_write(di, lr=lr))
 
+    async def reset_attitude(self) -> None:
+        """姿勢（クォータニオンの計算）をリセットする（CORE）"""
+        self._require_kind('core', 'reset_attitude')
+        await self._write(core_protocol.build_reset_attitude_write())
+
+    async def reset_analysis_logs(self) -> None:
+        """デバイスの解析ログ（歩数など）をリセットする。手元の歩数（self.step_count）も 0 に戻す"""
+        self._resolved_profile()
+        self.step_count = StepCount()
+        await self._write(core_protocol.build_reset_analysis_logs_write())
+
     # ── INSOLE だけのコマンド ─────────────────────────────────
 
     async def set_mount_position(self, mount_position: int) -> None:
         """
-        マウント位置を設定する（INSOLE）
+        取付位置を設定する
 
         Args:
-            mount_position: 0=足底・左、1=足底・右、2=足背・左、3=足背・右
+            mount_position: 0..3。bit0 が左右（0 = 左 / 1 = 右）、bit1 が足底 / 足背
+                （INSOLE: 0=足底・左、1=足底・右、2=足背・左、3=足背・右）
         """
+        if self.profile.kind == 'core':
+            core_protocol.validate_mount_position(mount_position)
+            di = await self.read_device_information()
+            await self._write(core_protocol.build_device_information_write(di, lr=mount_position))
+            return
         self._require_kind('insole', 'set_mount_position')
         insole_protocol.validate_mount_position(mount_position)
         di = await self.read_device_information()

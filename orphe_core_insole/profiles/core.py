@@ -19,7 +19,13 @@ HEADER_V3 = 50  # 200Hz モデル（4 サンプル）
 # device information に書き込むコマンド
 COMMAND_DEVICE_INFORMATION = 0x01
 COMMAND_LED = 0x02
+COMMAND_RESET_ATTITUDE = 0x03       # 姿勢（クォータニオンの計算）のリセット
+COMMAND_RESET_ANALYSIS_LOGS = 0x04  # 解析ログ（歩数など）のリセット。INSOLE も同じ
 DEVICE_INFORMATION_WRITE_SIZE = 20
+# 取付位置（lr）にこの値を書くと、FW は現在の取付位置を変えない（JS SDK と同じ）
+KEEP_MOUNT_POSITION = 0xFF
+# 取付位置の範囲（0..3）
+MOUNT_POSITIONS = range(4)
 
 
 class CoreDeviceInformation:
@@ -92,6 +98,21 @@ def validate_led_brightness(brightness: int) -> None:
 def validate_lr(lr: int) -> None:
     if lr < 0 or lr > 1:
         raise ValueError("lr must be 0 or 1.")
+
+
+def validate_mount_position(position: int) -> None:
+    if isinstance(position, bool) or not isinstance(position, int) or position not in MOUNT_POSITIONS:
+        raise ValueError(f"Invalid mount position: {position}. Use 0..3.")
+
+
+def build_reset_attitude_write() -> bytearray:
+    """姿勢（クォータニオンの計算）をリセットする"""
+    return bytearray([COMMAND_RESET_ATTITUDE])
+
+
+def build_reset_analysis_logs_write() -> bytearray:
+    """解析ログ（歩数など）をリセットする（CORE / INSOLE 共通）"""
+    return bytearray([COMMAND_RESET_ANALYSIS_LOGS])
 
 
 def _parse_v3(data: bytes | bytearray, sensor_range: Range) -> SensorValuesPacket:
@@ -189,6 +210,11 @@ class CoreProfile:
     write_wait_sec = WRITE_WAIT_INTERVAL_SEC
     lost_data_headers = frozenset({HEADER_V3})
 
+    def __init__(self, keep_mount_position_on_write: bool = True) -> None:
+        # レンジ・LED 輝度を書くとき、取付位置（lr）に 0xFF を書いて FW 側の現在値を変えないようにする。
+        # False なら読み直した lr をそのまま書く（ORPHE-CORE.py と同じバイト列。compat が使う）
+        self.keep_mount_position_on_write = keep_mount_position_on_write
+
     def matches_name(self, name: str | None) -> bool:
         return name is not None and "CR-" in name
 
@@ -209,7 +235,13 @@ class CoreProfile:
         ]
 
     def build_range_write(self, di: CoreDeviceInformation) -> bytearray:  # type: ignore[override]
-        return build_device_information_write(di)
+        return build_device_information_write(di, lr=self._lr_for_settings_write())
+
+    def build_led_brightness_write(self, di: CoreDeviceInformation, brightness: int) -> bytearray:
+        return build_device_information_write(di, lr=self._lr_for_settings_write(), led=brightness)
+
+    def _lr_for_settings_write(self) -> int | None:
+        return KEEP_MOUNT_POSITION if self.keep_mount_position_on_write else None
 
     def parse_sensor_values(self, data: bytes | bytearray, sensor_range: Range) -> SensorValuesPacket | None:
         if data[0] == HEADER_V3:

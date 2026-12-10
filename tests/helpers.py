@@ -257,7 +257,9 @@ class SimulatedClient(FakeClient):
             if data[1] != 2:
                 self.mode = data[1]
         elif data[0] == 0x01 and self.kind == 'core':
-            self.state[1], self.state[4], self.state[8], self.state[9] = data[1], data[2], data[7], data[8]
+            if data[1] != 0xFF:  # 0xFF は取付位置を変えない
+                self.state[1] = data[1]
+            self.state[4], self.state[8], self.state[9] = data[2], data[7], data[8]
         elif data[0] == 0x09 and self.kind == 'insole':
             self.state[1], self.state[8], self.state[9] = data[1], data[7], data[8]
 
