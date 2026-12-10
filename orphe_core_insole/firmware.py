@@ -11,7 +11,7 @@ FIRMWARE_NAME_BYTE_LENGTH = 23
 BUILD_ID_LENGTH = 15
 
 # FIFO（ところてん）に対応した FW の最初のリリース日
-CORE_FIFO_MIN_RELEASE_DATE = 20260905
+CORE_FIFO_MIN_RELEASE_DATE = 20260125
 INSOLE_FIFO_MIN_RELEASE_DATE = 20260510
 
 
@@ -100,7 +100,7 @@ InsoleHardwareRevision = Literal['INSL1.0', 'INSL1.1']
 # INSOLE の FW を表す buildId の目印
 INSOLE_BUILD_ID_MARKER = 'INSL'
 
-# INSL1.1 とみなす FW バージョン（major, minor）= INSL-1-0001
+# INSL1.1 とみなす最初の FW バージョン（major, minor）。major が同じで minor がこれ以上なら INSL1.1（INSL-1-0001 以降）
 INSL1_1_FIRMWARE_VERSION: tuple[int, int] = (1, 1)
 
 # バージョンだけでは INSL1.0 に見えるが、INSL1.1 として扱う FW（major, minor, release_date, patch）。
@@ -112,11 +112,11 @@ def insole_hardware_revision(firmware: FirmwareInfo | None) -> InsoleHardwareRev
     """
     FW 情報から INSOLE のハードウェア版（圧力センサーの配置）を判定する
 
-    `INSL-1-0001` と例外の 1 件（`INSL-1-0000-20260622-01`）が INSL1.1、それ以外と FW 不明は INSL1.0。
+    `INSL-1-0001` 以降（major 1・minor 1 以上）と例外の 1 件（`INSL-1-0000-20260622-01`）が INSL1.1、それ以外と FW 不明は INSL1.0。
     """
     if firmware is None or INSOLE_BUILD_ID_MARKER not in firmware.build_id.replace('-', ''):
         return 'INSL1.0'
-    if (firmware.major, firmware.minor) == INSL1_1_FIRMWARE_VERSION:
+    if firmware.major == INSL1_1_FIRMWARE_VERSION[0] and firmware.minor >= INSL1_1_FIRMWARE_VERSION[1]:
         return 'INSL1.1'
     key = (firmware.major, firmware.minor, firmware.release_date, firmware.patch)
     return 'INSL1.1' if key in INSL1_1_FIRMWARE_EXCEPTIONS else 'INSL1.0'
