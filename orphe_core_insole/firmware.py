@@ -81,6 +81,17 @@ def supports_pressure_calibration(firmware: FirmwareInfo | None) -> bool:
     return firmware is not None and firmware.release_date >= INSOLE_PRESSURE_CALIBRATION_MIN_RELEASE_DATE
 
 
+# INSOLE が STEP_ANALYSIS を Step 検出時だけ送る FW の最初のリリース日。
+# これ以降の FW は 1 歩ぶんを 1 つのパケット（ヘッダ 59）にまとめて送り、静止中は通知しない
+INSOLE_STEP_ANALYSIS_STEP_ONLY_MIN_RELEASE_DATE = 20260924
+
+
+def sends_step_analysis_only_on_steps(kind: str, firmware: FirmwareInfo | None) -> bool:
+    """STEP_ANALYSIS を Step 検出時だけ送る FW か（INSOLE のみ。CORE・FW 情報が無いときは False）"""
+    return (kind == 'insole' and firmware is not None
+            and firmware.release_date >= INSOLE_STEP_ANALYSIS_STEP_ONLY_MIN_RELEASE_DATE)
+
+
 # ── INSOLE のハードウェア版（圧力センサーの配置） ─────────────────────
 # INSL1.0: 旧配置（④ 中足部中央・⑤ 中足部外側）
 # INSL1.1: 新配置（④ 小趾球・⑤ 外側土踏まず）

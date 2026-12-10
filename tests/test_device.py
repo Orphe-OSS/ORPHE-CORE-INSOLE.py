@@ -266,6 +266,17 @@ class TestStepAnalysis(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorder.of('stride')[0].foot_angle, (10.0,))
         self.assertEqual(device.step_count.quat, 1)
 
+    async def test_merged_step_packet_is_ignored(self):
+        # INSOLE の FW 20260924 以降のまとめたパケット（先頭 59）は InsoleGait で受け取る
+        device, client = await connected(insole_profile())
+        recorder = Recorder()
+        recorder.listen(device, 'gait', 'stride', 'pronation', 'quat_distance')
+        await device.start_step_analysis_notification()
+        handler = client.notify[CHARACTERISTIC_STEP_ANALYSIS_UUID]
+        for step in (1, 0x0102, 0x0204):  # data[1] がサブヘッダ 0 / 1 / 2 に見える番号
+            await handler(None, bytearray(bytes([59]) + step.to_bytes(2, 'big') + bytes(48)))
+        self.assertEqual(recorder.names(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

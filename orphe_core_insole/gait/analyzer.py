@@ -4,6 +4,12 @@ InsoleGait — INSOLE の歩行解析をリアルタイムに受け取る
 INSOLE の FW は歩いている間の歩行パラメーター（ストライド・立脚期 / 遊脚期・接地パターン・
 プロネーションなど）を計算し、STEP_ANALYSIS で通知する。購読するだけでよい（モードの変更は要らない）。
 
+送り方は FW で違う（どちらの形式も自動で見分けてデコードする）。
+
+- FW 20260924 より前: 1 歩ぶんを 3 種類のサブパケット（ヘッダ 51）に分けて送り、motion も常に届く。
+- FW 20260924 以降: Step を検出したときに 1 歩ぶんを 1 つのパケット（ヘッダ 59）で送る。
+  motion は無く、静止中は通知が来ない（sends_only_on_steps）。
+
     gait = InsoleGait(device)                  # connect() 済みの OrpheCoreInsole（INSOLE）
     gait.on('gait', lambda row: print(row))
     if await gait.start():
@@ -24,9 +30,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..firmware import sends_step_analysis_only_on_steps
 from ..uuids import CHARACTERISTIC_STEP_ANALYSIS_UUID
 from .aggregator import GAIT_CSV_HEADER, GaitAggregator, GaitRow, GaitStepLossInfo, GaitStepLossStats, gait_row_to_csv
-from .packet import GaitMotionPacket, GaitPacket, decode_gait_packet
+from .packet import GAIT_PACKET_HEADER, GaitMotionPacket, GaitPacket, decode_gait_packet
 
 if TYPE_CHECKING:
     from ..device import OrpheCoreInsole
@@ -46,8 +53,8 @@ class GaitTransportInfo:
 
     received_at: int                # 受け取った時刻（epoch ms）
     byte_length: int
-    header: int | None              # 先頭バイト（歩行解析のパケットなら 51）
-    subheader: int | None
+    header: int | None              # 先頭バイト（歩行解析のパケットなら 51、まとめたパケットなら 59）
+    subheader: int | None           # サブヘッダ（ヘッダ 51 のときだけ。まとめたパケットなどは None）
     valid: bool                     # 歩行解析のパケットとしてデコードできたか
     transport_notifications: int    # ここまでの notify の数
     valid_packets: int              # ここまでの有効なパケットの数
@@ -60,6 +67,7 @@ class GaitDiagnostics:
 
     running: bool                   # start() 済みか
     subscribed: bool                # STEP_ANALYSIS を購読できているか
+    sends_only_on_steps: bool       # FW が Step 検出時だけ送るか（InsoleGait.sends_only_on_steps）
     transport_notifications: int
     valid_packets: int
     invalid_packets: int
@@ -105,7 +113,7 @@ class InsoleGait:
         イベントを購読する。戻り値を呼ぶと購読をやめる
 
         gait(GaitRow)                   1 歩ぶんがそろったとき
-        motion(GaitMotionPacket)        姿勢と変位の連続値が届くたび
+        motion(GaitMotionPacket)        姿勢と変位の連続値が届くたび（FW 20260924 以降は届かない）
         raw(GaitPacket)                 デコードできたパケットすべて
         transport(GaitTransportInfo)    notify を受け取るたび
         diagnostic(dict)                購読の開始・切断・待ち時間切れなど（'type' に種類）
@@ -148,11 +156,22 @@ class InsoleGait:
     def is_running(self) -> bool:
         return self._running
 
+    @property
+    def sends_only_on_steps(self) -> bool:
+        """
+        FW が STEP_ANALYSIS を Step 検出時だけ送るなら True（INSOLE の FW 20260924 以降）
+
+        True のときは静止中に通知が来ないので、届かないことを故障とみなさない。
+        FW が分からない・古い FW・CORE は False。FW は start() で読む（読んでいなければ）。
+        """
+        return sends_step_analysis_only_on_steps(self.device.kind, self.device.firmware)
+
     def diagnostics(self) -> GaitDiagnostics:
         """購読の状態と受信の数（購読できたことと、データが実際に届いていることを分けて確かめる）"""
         return GaitDiagnostics(
             running=self._running,
             subscribed=self._subscribed,
+            sends_only_on_steps=self.sends_only_on_steps,
             transport_notifications=self._transport_notifications,
             valid_packets=self._valid_packets,
             invalid_packets=self._invalid_packets,
@@ -243,6 +262,12 @@ class InsoleGait:
         if not self.device.is_connected():
             self._report_error(RuntimeError("InsoleGait.start(): insole is not connected"))
             return False
+        if self.device.kind == 'insole' and self.device.firmware is None:
+            # 送り方（Step 検出時だけか）の判定に使う。読めなければ古い FW として扱う
+            try:
+                await self.device.read_firmware_info()
+            except Exception as error:  # noqa: BLE001
+                self._report_error(error)
         if not self._running:
             self.aggregator = GaitAggregator()
             self._attach_aggregator()
@@ -310,7 +335,8 @@ class InsoleGait:
     def _on_packet(self, data: bytes) -> None:
         received_at = int(time.time() * 1000)
         header = data[0] if len(data) > 0 else None
-        subheader = data[1] if len(data) > 1 else None
+        # サブヘッダを持つのは従来の形式（ヘッダ 51）だけ
+        subheader = data[1] if header == GAIT_PACKET_HEADER and len(data) > 1 else None
         self._transport_notifications += 1
         self._last_transport_at = received_at
         packet: GaitPacket | None = None

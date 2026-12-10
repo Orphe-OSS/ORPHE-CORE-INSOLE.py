@@ -385,7 +385,11 @@ async def step_insole(args: argparse.Namespace, device: OrpheCoreInsole) -> int:
     if not await gait.start():
         return 1
     try:
-        log("受信中...（歩くと 1 歩ごとに表示されます。Ctrl+C で終了）")
+        if gait.sends_only_on_steps:
+            # FW 20260924 以降は Step 検出時だけ届くので、静止中に何も来なくても正常
+            log("歩行待ち...（FW 20260924 以降は歩いたときだけ届きます。Ctrl+C で終了）")
+        else:
+            log("受信中...（歩くと 1 歩ごとに表示されます。Ctrl+C で終了）")
         await wait_while_connected(device, args.duration)
     finally:
         await gait.stop()
@@ -761,7 +765,7 @@ def build_parser() -> argparse.ArgumentParser:
     step = sub.add_parser('step', parents=[common], help="歩行解析を表示する")
     step.add_argument('--duration', type=float, help="受信する秒数（既定: Ctrl+C まで）")
     step.add_argument('--quat-distance', action='store_true',
-                      help="quat_distance（INSOLE は motion。歩いていない間も届く）も表示する")
+                      help="quat_distance（INSOLE は motion。歩いていない間も届く。INSOLE の FW 20260924 以降は無し）も表示する")
     step.add_argument('--csv', help="1 歩ずつの歩行パラメーターを CSV に書き出す（INSOLE。終了時）")
     step.set_defaults(handler=cmd_step)
 

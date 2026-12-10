@@ -113,7 +113,7 @@ await device.disconnect()
 | `quat` | `QuatData` | 両方（INSOLE の streaming mode 3 は無し） |
 | `pressure` | `PressureData`（6ch の ADC 値） | INSOLE |
 | `converted_pressure` | `PressureData`（6ch の圧力 [N]。下の「圧力の換算」参照） | INSOLE |
-| `gait` / `stride` / `pronation` / `quat_distance` | 歩行解析（`start_step_analysis_notification()`。INSOLE は下の `InsoleGait` がおすすめ） | 両方 |
+| `gait` / `stride` / `pronation` / `quat_distance` | 歩行解析（`start_step_analysis_notification()`。INSOLE は下の `InsoleGait` がおすすめ。INSOLE の FW 20260924 以降のまとめた形式はこのイベントでは出ず、`InsoleGait` で受け取る） | 両方 |
 | `sensor_values` | `SensorValuesPacket`（1 パケットぶんのサンプル。個別のイベントのあとに届く） | 両方 |
 | `lost_data` | 直前と今回のシリアル番号 | 両方 |
 | `disconnect` | なし | 両方 |
@@ -164,6 +164,15 @@ if await gait.start():
     await gait.stop()
     gait.save_csv('gait.csv')
 ```
+
+STEP_ANALYSIS の送り方は INSOLE の FW によって違います。どちらのパケットも自動で見分けてデコードし、同じ `GaitRow` で `gait` イベントに渡します。
+
+| FW | 送り方 |
+|---|---|
+| 20260924 より前 | 1 歩ぶんを 3 種類のサブパケット（ヘッダ 51、20 バイト）に分けて送る。motion（`motion` イベント）も常に届く |
+| 20260924 以降 | Step を検出したときに 1 歩ぶんを 1 つのパケット（ヘッダ 59、51 バイト）で送る。motion は無く、静止中は通知が来ない。歩行タイプ `other` が届くことがある |
+
+`gait.sends_only_on_steps` が `True`（INSOLE かつ FW 20260924 以降）のときは、静止中に通知が来なくても故障ではありません。FW 情報は `start()` で読みます（まだ読んでいなければ）。
 
 ### 時刻合わせ
 

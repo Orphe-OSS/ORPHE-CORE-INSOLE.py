@@ -38,7 +38,7 @@ from .pressure import (
     pressure_sensor_labels_for,
     sensor_layout_for,
 )
-from .gait import GaitMotionPacket, GaitRow, InsoleGait
+from .gait import GaitMotionPacket, GaitRow, GaitStepPacket, InsoleGait
 from .packets import SensorFrame, SensorValuesPacket, parse_step_analysis
 from .profiles import (
     ACC_RANGES,
@@ -96,6 +96,7 @@ __all__ = [
     'GaitData',
     'GaitMotionPacket',
     'GaitRow',
+    'GaitStepPacket',
     'GyroData',
     'InsoleDeviceInformation',
     'InsoleGait',

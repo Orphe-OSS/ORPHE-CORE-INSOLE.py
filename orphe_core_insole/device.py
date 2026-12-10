@@ -26,6 +26,7 @@ from .firmware import (
     insole_hardware_revision,
     supports_pressure_calibration,
 )
+from .gait.packet import GAIT_MERGED_PACKET_HEADER
 from .packets import parse_step_analysis
 from .pressure import (
     PRESSURE_SENSOR_COUNT,
@@ -415,7 +416,6 @@ class OrpheCoreInsole:
         """hardware_revision に合った ch1〜6 の呼び名。read_firmware_info() 前と CORE では None"""
         return pressure_sensor_labels_for(self.hardware_revision) if self.hardware_revision else None
 
-
     # ── 時刻 ─────────────────────────────────────────────────
 
     async def read_date_time(self) -> DeviceDateTime:
@@ -683,7 +683,14 @@ class OrpheCoreInsole:
         return converted
 
     def handle_step_analysis(self, data: bytes | bytearray) -> None:
-        """STEP_ANALYSIS パケットを 1 つ処理する"""
+        """
+        STEP_ANALYSIS パケットを 1 つ処理する
+
+        INSOLE の FW 20260924 以降が送る 1 歩ぶんをまとめたパケット（先頭 59）はサブヘッダを持たず、
+        gait / stride / pronation イベントの形にならないので無視する（InsoleGait で受け取る）。
+        """
+        if self.kind == 'insole' and len(data) > 0 and data[0] == GAIT_MERGED_PACKET_HEADER:
+            return
         result = parse_step_analysis(data, self.step_count)
         if result is not None:
             self._emit(*result)
