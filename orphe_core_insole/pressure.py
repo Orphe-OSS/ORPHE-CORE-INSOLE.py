@@ -275,3 +275,119 @@ def mirror_for_side(layout: Sequence[PressureSensorPoint],
     if side == 'left':
         return tuple(replace(p, x=-p.x) for p in layout)
     return tuple(layout)
+
+
+# ── 圧力の検証と圧力中心（CoP） ──────────────────────────────────
+# JS SDK（insole-utils の validatePress / computeCoP）と同じ判定
+
+PRESSURE_SATURATION_VALUE = 65535  # uint16 の上限
+
+PressureFlag = Literal['BAD_LENGTH', 'NOT_FINITE', 'NEGATIVE', 'SATURATED_CH']
+CoPFlag = Literal['BAD_LENGTH', 'NOT_FINITE', 'NEGATIVE', 'SATURATED_CH', 'BAD_LAYOUT', 'LOAD_BELOW_THRESHOLD']
+
+
+@dataclass(frozen=True)
+class PressureValidation:
+    """
+    validate_pressure() の結果
+
+    Attributes:
+        ok: flags が空なら True
+        values: 6ch に整えた値（欠け・非有限・負は 0、飽和は上限値）
+        flags: 見つかった問題（BAD_LENGTH / NOT_FINITE / NEGATIVE / SATURATED_CH）
+        saturated: 飽和していた ch
+    """
+
+    ok: bool
+    values: tuple[float, ...]
+    flags: tuple[PressureFlag, ...]
+    saturated: tuple[int, ...]
+
+
+def validate_pressure(values: Sequence[float] | None,
+                      saturation_value: float = PRESSURE_SATURATION_VALUE) -> PressureValidation:
+    """
+    圧力 1 フレームを検証する（元の値は変えない）
+
+    BAD_LENGTH: 6ch に足りない（0 で埋める） / NOT_FINITE: NaN・無限大・数値でない（0 にする） /
+    NEGATIVE: 負（0 にする） / SATURATED_CH: 飽和値（既定 65535）に張り付いた ch がある
+    """
+    flags: list[PressureFlag] = []
+    saturated: list[int] = []
+    source = list(values) if values is not None else []
+    if len(source) < PRESSURE_SENSOR_COUNT:
+        flags.append('BAD_LENGTH')
+    sanitized: list[float] = []
+    for i in range(PRESSURE_SENSOR_COUNT):
+        try:
+            value = float(source[i])
+        except (IndexError, TypeError, ValueError):
+            value = math.nan
+        if not math.isfinite(value):
+            # 長さ不足で欠けたぶんは BAD_LENGTH にまとめる
+            if i < len(source):
+                flags.append('NOT_FINITE')
+            sanitized.append(0.0)
+        elif value < 0:
+            flags.append('NEGATIVE')
+            sanitized.append(0.0)
+        elif value >= saturation_value:
+            saturated.append(i)
+            sanitized.append(float(saturation_value))
+        else:
+            sanitized.append(value)
+    if saturated:
+        flags.append('SATURATED_CH')
+    unique_flags = tuple(dict.fromkeys(flags))
+    return PressureValidation(not unique_flags, tuple(sanitized), unique_flags, tuple(saturated))
+
+
+@dataclass(frozen=True)
+class CenterOfPressure:
+    """
+    compute_cop() の結果
+
+    Attributes:
+        x, y: 圧力中心（layout と同じ座標系）。is_valid が False なら 0
+        load: 合計荷重（入力と同じ単位）
+        is_valid: 使ってよい値か
+        flags: 見つかった問題（validate_pressure() の flags + BAD_LAYOUT / LOAD_BELOW_THRESHOLD）
+    """
+
+    x: float
+    y: float
+    load: float
+    is_valid: bool
+    flags: tuple[CoPFlag, ...]
+
+
+def compute_cop(values: Sequence[float] | None, layout: Sequence[PressureSensorPoint] | None = None,
+                min_load: float = 1) -> CenterOfPressure:
+    """
+    圧力中心（CoP）を計算する
+
+    Args:
+        values: 6ch の圧力（ADC 値でも N でもよい）
+        layout: センサー座標。既定は SENSOR_LAYOUT（INSL1.0・右足基準）。INSL1.1 の個体は
+            device.sensor_layout か SENSOR_LAYOUT_INSL1_1、左足は mirror_for_side(layout, 'left') を渡す
+        min_load: 合計荷重がこれ未満なら is_valid を False にする
+    """
+    sensors = SENSOR_LAYOUT if layout is None else layout
+    if min_load < 0:
+        min_load = 1
+    validated = validate_pressure(values)
+    flags: tuple[CoPFlag, ...] = validated.flags
+    if len(sensors) < PRESSURE_SENSOR_COUNT:
+        return CenterOfPressure(0.0, 0.0, 0.0, False, (*flags, 'BAD_LAYOUT'))
+    load = 0.0
+    for value in validated.values:
+        load += value
+    if load < min_load:
+        return CenterOfPressure(0.0, 0.0, load, False, (*flags, 'LOAD_BELOW_THRESHOLD'))
+    cop_x = 0.0
+    cop_y = 0.0
+    for i, value in enumerate(validated.values):
+        weight = value / load
+        cop_x += sensors[i].x * weight
+        cop_y += sensors[i].y * weight
+    return CenterOfPressure(cop_x, cop_y, load, validated.ok, flags)

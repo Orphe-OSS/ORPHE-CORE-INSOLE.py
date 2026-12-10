@@ -92,6 +92,96 @@ def sends_step_analysis_only_on_steps(kind: str, firmware: FirmwareInfo | None) 
             and firmware.release_date >= INSOLE_STEP_ANALYSIS_STEP_ONLY_MIN_RELEASE_DATE)
 
 
+# ── 取得モード ─────────────────────────────────────────────────────
+# JS SDK の CORE_MODES / INSOLE_MODES と同じ。FW のリリース日で使えるモードを絞る
+
+
+@dataclass(frozen=True)
+class DeviceMode:
+    """
+    デバイスの取得モード
+
+    Attributes:
+        id: モードの ID（STREAMING_4 / STEP_ANALYSIS / FIFO など）
+        label: 表示用のラベル
+        min_release_date: 使うのに必要な最小の FW リリース日（YYYYMMDD）。0 は FW を問わない
+    """
+
+    id: str
+    label: str
+    min_release_date: int = 0
+
+
+@dataclass(frozen=True)
+class InsoleStreamingMode:
+    """
+    INSOLE の SENSOR_VALUES のリアルタイム配信モード
+
+    Attributes:
+        mode: streaming mode の番号（set_data_streaming_mode() に渡す値）
+        header: 届くパケットのヘッダ
+        sample_hz: センサーのサンプリング周波数[Hz]
+        packet_hz: BLE パケットの送出周波数[Hz]
+        quat / gyro / acc / pressure: そのモードで届くか
+        label: 表示用のラベル
+    """
+
+    mode: int
+    header: int
+    sample_hz: int
+    packet_hz: int
+    quat: bool
+    gyro: bool
+    acc: bool
+    pressure: bool
+    label: str
+
+
+INSOLE_STREAMING_MODES: dict[int, InsoleStreamingMode] = {
+    1: InsoleStreamingMode(1, 50, 200, 50, True, True, True, False, 'Orientation 200 Hz'),
+    3: InsoleStreamingMode(3, 55, 200, 50, False, True, True, True, 'Pressure + IMU 200 Hz'),
+    4: InsoleStreamingMode(4, 56, 100, 50, True, True, True, True, 'Full sensor 100 Hz'),
+}
+
+CORE_MODES: tuple[DeviceMode, ...] = (
+    DeviceMode('STEP_ANALYSIS_AND_SENSOR_VALUES', 'Step analysis + sensor values'),
+    DeviceMode('STEP_ANALYSIS', 'Step analysis'),
+    DeviceMode('SENSOR_VALUES', 'Sensor values'),
+    DeviceMode('FIFO', 'Lossless FIFO recording', CORE_FIFO_MIN_RELEASE_DATE),
+)
+
+INSOLE_MODES: tuple[DeviceMode, ...] = (
+    DeviceMode('STREAMING_4', INSOLE_STREAMING_MODES[4].label),
+    DeviceMode('STREAMING_3', INSOLE_STREAMING_MODES[3].label),
+    DeviceMode('STREAMING_1', INSOLE_STREAMING_MODES[1].label),
+    DeviceMode('STEP_ANALYSIS', 'Gait analysis'),
+    DeviceMode('FIFO', 'Lossless FIFO recording', INSOLE_FIFO_MIN_RELEASE_DATE),
+)
+
+_STREAMING_MODE_ID = re.compile(r'^STREAMING_(\d+)$')
+
+
+def insole_streaming_mode_of(mode_id: str) -> int | None:
+    """STREAMING_* のモード ID → streaming mode の番号。それ以外は None"""
+    matched = _STREAMING_MODE_ID.match(mode_id)
+    if matched is None:
+        return None
+    mode = int(matched.group(1))
+    return mode if mode in INSOLE_STREAMING_MODES else None
+
+
+def available_modes(kind: str, firmware: FirmwareInfo | None) -> tuple[DeviceMode, ...]:
+    """
+    デバイスで使える取得モード
+
+    FW 情報が無ければ絞らずに全部返す（JS SDK の availableModes と同じ）。種別が決まっていなければ空。
+    """
+    modes = CORE_MODES if kind == 'core' else INSOLE_MODES if kind == 'insole' else ()
+    if firmware is None:
+        return modes
+    return tuple(mode for mode in modes if firmware.release_date >= mode.min_release_date)
+
+
 # ── INSOLE のハードウェア版（圧力センサーの配置） ─────────────────────
 # INSL1.0: 旧配置（④ 中足部中央・⑤ 中足部外側）
 # INSL1.1: 新配置（④ 小趾球・⑤ 外側土踏まず）

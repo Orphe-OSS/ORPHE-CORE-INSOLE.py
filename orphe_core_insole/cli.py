@@ -27,7 +27,12 @@ from . import __version__
 from .device import OrpheCoreInsole, UnsupportedOperationError
 from .fifo import FifoRecorder
 from .fifo.protocol import FIFO_IMU_ODR_HZ, extract_timestamp_ms, layout_of
-from .firmware import CORE_FIFO_MIN_RELEASE_DATE, INSOLE_FIFO_MIN_RELEASE_DATE, supports_fifo
+from .firmware import (
+    CORE_FIFO_MIN_RELEASE_DATE,
+    INSOLE_FIFO_MIN_RELEASE_DATE,
+    INSOLE_STREAMING_MODES,
+    supports_fifo,
+)
 from .gait import InsoleGait
 from .packets import SensorFrame, SensorValuesPacket
 from .profiles import ACC_RANGES, GYRO_RANGES, AutoProfile, core_profile, insole_profile
@@ -41,7 +46,7 @@ EXPECTED_RATES = {
     ('insole', 56): 100,
 }
 # INSOLE の streaming mode と届くヘッダ
-INSOLE_MODE_HEADERS = {1: 50, 3: 55, 4: 56}
+INSOLE_MODE_HEADERS = {mode: spec.header for mode, spec in INSOLE_STREAMING_MODES.items()}
 DEFAULT_INSOLE_MODE = 4
 # SENSOR_VALUES のシリアル番号は 16 ビット
 SERIAL_NUMBER_MODULO = 65536
