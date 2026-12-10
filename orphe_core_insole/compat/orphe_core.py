@@ -88,3 +88,7 @@ class Orphe(LegacyOrphe):
             await super().set_lr(lr)
         except ValueError as error:
             print(error)
+
+    async def reset_motion_sensor_attitude(self) -> None:
+        """姿勢（クォータニオンの計算）をリセットする（JS SDK の resetMotionSensorAttitude と同じ）"""
+        await self.reset_attitude()
