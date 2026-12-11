@@ -27,7 +27,12 @@ from . import __version__
 from .device import OrpheCoreInsole, UnsupportedOperationError
 from .fifo import FifoRecorder
 from .fifo.protocol import FIFO_IMU_ODR_HZ, extract_timestamp_ms, layout_of
-from .firmware import CORE_FIFO_MIN_RELEASE_DATE, INSOLE_FIFO_MIN_RELEASE_DATE, supports_fifo
+from .firmware import (
+    CORE_FIFO_MIN_RELEASE_DATE,
+    INSOLE_FIFO_MIN_RELEASE_DATE,
+    INSOLE_STREAMING_MODES,
+    supports_fifo,
+)
 from .gait import InsoleGait
 from .packets import SensorFrame, SensorValuesPacket
 from .profiles import ACC_RANGES, GYRO_RANGES, AutoProfile, core_profile, insole_profile
@@ -41,7 +46,7 @@ EXPECTED_RATES = {
     ('insole', 56): 100,
 }
 # INSOLE の streaming mode と届くヘッダ
-INSOLE_MODE_HEADERS = {1: 50, 3: 55, 4: 56}
+INSOLE_MODE_HEADERS = {mode: spec.header for mode, spec in INSOLE_STREAMING_MODES.items()}
 DEFAULT_INSOLE_MODE = 4
 # SENSOR_VALUES のシリアル番号は 16 ビット
 SERIAL_NUMBER_MODULO = 65536
@@ -97,6 +102,14 @@ def frame_row(frame: SensorFrame, device: OrpheCoreInsole) -> list[Any]:
         *(pressure.values if pressure else ('',) * 6),
         *(device.convert_pressure(pressure).values if pressure else ('',) * 6),
     ]
+
+
+def describe_pressure_layout(device: OrpheCoreInsole) -> str:
+    """圧力センサーの配置（ハードウェア版と ④⑤ の位置）を表示用の文字列にする（INSOLE）"""
+    labels = device.pressure_sensor_labels
+    if device.hardware_revision is None or labels is None:
+        return '-'
+    return f"{device.hardware_revision}（④ {labels[3].ja}・⑤ {labels[4].ja}）"
 
 
 def describe_calibrations(calibrations: list | None) -> list[str]:
@@ -228,6 +241,7 @@ async def cmd_info(args: argparse.Namespace) -> int:
         print(f"Firmware: {firmware.name if firmware else '-'}")
         await device.print_device_information()
         if device.kind == 'insole':
+            print(f"Pressure layout: {describe_pressure_layout(device)}")
             print("Pressure calibration:")
             for line in describe_calibrations(await device.read_pressure_calibrations()):
                 print(f"  {line}")
@@ -376,7 +390,11 @@ async def step_insole(args: argparse.Namespace, device: OrpheCoreInsole) -> int:
     if not await gait.start():
         return 1
     try:
-        log("受信中...（歩くと 1 歩ごとに表示されます。Ctrl+C で終了）")
+        if gait.sends_only_on_steps:
+            # FW 20260924 以降は Step 検出時だけ届くので、静止中に何も来なくても正常
+            log("歩行待ち...（FW 20260924 以降は歩いたときだけ届きます。Ctrl+C で終了）")
+        else:
+            log("受信中...（歩くと 1 歩ごとに表示されます。Ctrl+C で終了）")
         await wait_while_connected(device, args.duration)
     finally:
         await gait.stop()
@@ -646,6 +664,7 @@ async def cmd_check(args: argparse.Namespace) -> int:
         di = await device.read_device_information()
         runner.add('PASS', 'device information の読み出し', f"battery={di.battery}")
         if device.kind == 'insole':
+            runner.add('INFO', '圧力センサーの配置', describe_pressure_layout(device))
             calibrations = await device.read_pressure_calibrations()
             runner.add('INFO', '圧力校正係数', ' / '.join(describe_calibrations(calibrations)))
 
@@ -751,7 +770,7 @@ def build_parser() -> argparse.ArgumentParser:
     step = sub.add_parser('step', parents=[common], help="歩行解析を表示する")
     step.add_argument('--duration', type=float, help="受信する秒数（既定: Ctrl+C まで）")
     step.add_argument('--quat-distance', action='store_true',
-                      help="quat_distance（INSOLE は motion。歩いていない間も届く）も表示する")
+                      help="quat_distance（INSOLE は motion。歩いていない間も届く。INSOLE の FW 20260924 以降は無し）も表示する")
     step.add_argument('--csv', help="1 歩ずつの歩行パラメーターを CSV に書き出す（INSOLE。終了時）")
     step.set_defaults(handler=cmd_step)
 

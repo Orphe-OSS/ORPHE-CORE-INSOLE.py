@@ -48,6 +48,7 @@ from .protocol import (
     decode_fifo_packet,
     expand_requests_to_list,
     extract_timestamp_ms,
+    is_fifo_data_header,
     layout_of,
     max_pairs_per_request,
     parse_current_serial,
@@ -87,10 +88,12 @@ class FifoProgressInfo:
     collected: int              # 回収したパケット数
     last_received: int          # 直近の要求で受け取ったパケット数
     current_serial: int | None  # FW の最新シリアル番号
-    lag: int                    # 追従の遅れ（まだ取っていないシリアル数）。1500 に近づくと欠損する
+    lag: int                    # 追従の遅れ（まだ取っていないシリアル数）。ring_capacity に近づくと欠損する
     dropped: int                # 回復できなかった累計
     draining: bool = False      # stop() 後の回収中
     catchup: bool = False       # stop() 時点のバックログを回収中
+    frames_per_packet: int | None = None  # 1 パケットのサンプル数（INSOLE 4 / 8、CORE 8。未受信なら None）
+    ring_capacity: int = 1500   # lag の上限 packet 数（104B 形式 1500 / INSOLE 8 サンプル形式 750）
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,53 @@ class FifoStoppedInfo:
     catchup_recovered: int    # stop() 後のバックログ回収で回収した数
 
 
+@dataclass(frozen=True)
+class FifoCheckpoint:
+    """
+    create_checkpoint() が返す区間の起点
+
+    Attributes:
+        capture_id: 収録の通し番号。start() / reset() ごとに増え、またぐと集計できない
+        serial: 起点のシリアル番号（要求し終えた位置。未同期なら None）
+        dropped: 起点の時点の累計欠損数
+        collected: 起点の時点の回収済みパケット数
+    """
+
+    capture_id: int
+    serial: int | None
+    dropped: int
+    collected: int
+
+
+@dataclass(frozen=True)
+class FifoSummary:
+    """
+    summarize_since() が返す区間の欠損集計
+
+    Attributes:
+        available: 集計できたら True（別の収録の checkpoint・未同期なら False）
+        first / last: 区間の先頭・末尾のシリアル番号
+        expected: 区間に含まれるはずのパケット数
+        received: 実際に回収できたパケット数
+        missing: expected - received
+        missing_rate: 欠損率（0..1）
+        dropped: 区間の欠損数（available なら missing、そうでなければ累計欠損の増分）
+        reported_dropped_delta: 区間内で data_loss として計上された欠損数
+        checkpoint: 集計に使った checkpoint
+    """
+
+    available: bool
+    first: int | None
+    last: int | None
+    expected: int
+    received: int
+    missing: int
+    missing_rate: float
+    dropped: int
+    reported_dropped_delta: int | None
+    checkpoint: FifoCheckpoint | None
+
+
 @dataclass
 class _Received:
     packets: dict[int, bytes] = field(default_factory=dict)
@@ -136,7 +186,7 @@ class FifoRecorder:
     FIFO（ロスレス）収録
 
     Args:
-        device: connect() 済みの OrpheCoreInsole（CORE は FW 20260905 以降、INSOLE は 20260510 以降）
+        device: connect() 済みの OrpheCoreInsole（CORE は FW 20260125 以降、INSOLE は 20260510 以降）
         startup_delay_sec: 蓄積を始めてから最初に要求するまでの待ち
         read_pressure_calibrations: INSOLE で個体別圧力校正係数をまだ読んでいなければ、開始前に読む（CSV の N 換算に使う）
         stop_on_loss: 回復できない欠損が出たら収録を止める
@@ -183,6 +233,12 @@ class FifoRecorder:
         # データ要求 1 回のバイト数（start() で書き込める長さから決める）と載せられる組数
         self.request_size = FIFO_REQUEST_FULL_SIZE
         self._max_pairs = max_pairs_per_request(FIFO_REQUEST_FULL_SIZE)
+        # 収録の通し番号（start() / reset() で増える。checkpoint の有効範囲の判定に使う）
+        self.capture_id = 0
+        # 収録中に届いた notify の内訳（'ヘッダ(hex):長さ' → 件数）
+        self._notify_counts: dict[str, int] = {}
+        # 未対応のデータパケットを知らせたか（収録ごとに 1 回）
+        self._warned_unknown_packet = False
 
     # ── 状態 ──────────────────────────────────────────────────
 
@@ -204,13 +260,76 @@ class FifoRecorder:
     def is_running(self) -> bool:
         return self._running
 
+    @property
+    def frames_per_packet(self) -> int | None:
+        """収録中のパケット形式（1 パケットのサンプル数。INSOLE 4 / 8、CORE 8。データ未受信なら None）"""
+        return self.state.frames_per_packet
+
+    @property
+    def ring_capacity(self) -> int:
+        """lag がこれを超えたぶんを回復不能とする上限 packet 数（104B 形式 1500 / INSOLE 8 サンプル形式 750）"""
+        return self.state.ring_capacity
+
+    @property
+    def notify_stats(self) -> dict[str, int]:
+        """
+        収録中に届いた notify の内訳 {'ヘッダ(hex):長さ': 件数}。例: {'35:7': 120, '3a:200': 950}
+
+        0 件で終わったときに何が届いていたかを切り分ける診断用。start() ごとにリセットする。
+        """
+        return dict(self._notify_counts)
+
     def reset(self) -> None:
-        """回収したデータと欠損の数を捨てる（収録中は何もしない）"""
+        """回収したデータと欠損の数を捨てる（収録中は何もしない）。それまでの checkpoint は無効になる"""
         if self._running:
             return
         self.state = FifoLoopState()
+        self.capture_id += 1
         self.lag = 0
         self._last_current_serial = None
+
+    # ── 区間の集計 ────────────────────────────────────────────
+
+    def create_checkpoint(self) -> FifoCheckpoint:
+        """
+        いまの要求境界を記録する
+
+        到着時刻ではなくシリアル番号の範囲で、後の区間が欠損なく取れたかを summarize_since() で判定する
+        （プレビューのあと本番の計測を始めるときなどに使う）。
+        """
+        return FifoCheckpoint(self.capture_id, self.state.last_serial, self.state.dropped,
+                              len(self.state.raw_store))
+
+    def summarize_since(self, checkpoint: FifoCheckpoint | None) -> FifoSummary:
+        """
+        checkpoint の直後から、いま要求し終えたシリアル番号までの欠損を回収済みデータで数え直す
+
+        再要求で到着順が前後しても、stop() 後の回収を含めた最終的な欠損を返す。
+        """
+        start = checkpoint.serial if checkpoint is not None else None
+        end = self.state.last_serial
+        checkpoint_dropped = checkpoint.dropped if checkpoint is not None else 0
+        if checkpoint is None or checkpoint.capture_id != self.capture_id or start is None or end is None:
+            return FifoSummary(False, None, None, 0, 0, 0, 0.0,
+                               max(0, self.state.dropped - checkpoint_dropped), None, checkpoint)
+        expected = serial_distance(start, end)
+        received = len(self.serials_since(checkpoint))
+        missing = max(0, expected - received)
+        return FifoSummary(
+            True, (start + 1) % UINT16_MAX if expected > 0 else None, end, expected, received, missing,
+            missing / expected if expected > 0 else 0.0,
+            # 区間の dropped は、このシリアル範囲で実際に回収できなかった数を使う
+            missing, max(0, self.state.dropped - checkpoint_dropped), checkpoint)
+
+    def serials_since(self, checkpoint: FifoCheckpoint | None) -> list[int]:
+        """checkpoint の範囲に含まれる回収済みのシリアル番号"""
+        start = checkpoint.serial if checkpoint is not None else None
+        end = self.state.last_serial
+        if checkpoint is None or checkpoint.capture_id != self.capture_id or start is None or end is None:
+            return []
+        expected = serial_distance(start, end)
+        return [serial for serial in self.state.raw_store
+                if 0 < serial_distance(start, serial) <= expected]
 
     # ── イベント ──────────────────────────────────────────────
 
@@ -258,6 +377,9 @@ class FifoRecorder:
         return create_get_sensor_data_request(pairs, self.request_size)
 
     def _on_notify(self, data: bytes) -> None:
+        header = f"{data[0]:02x}" if data else '--'
+        key = f"{header}:{len(data)}"
+        self._notify_counts[key] = self._notify_counts.get(key, 0) + 1
         if self._listeners['notify']:
             self._emit('notify', data)
         self._queue.push(data)
@@ -328,6 +450,9 @@ class FifoRecorder:
             return False
 
         self.state = FifoLoopState()
+        self.capture_id += 1
+        self._notify_counts = {}
+        self._warned_unknown_packet = False  # 未対応パケットの通知は収録ごとに 1 回
         self.lag = 0
         # INSOLE は CSV の圧力換算に個体別校正係数を使う。まだ読んでいなければ FIFO の前に読む
         if self.kind == 'insole' and self.read_pressure_calibrations and device.pressure_calibrations is None:
@@ -532,7 +657,8 @@ class FifoRecorder:
 
             self._absorb(received.packets, overwrite=True)
             self._emit('progress', FifoProgressInfo(
-                len(state.raw_store), len(received.packets), current_serial, self.lag, state.dropped))
+                len(state.raw_store), len(received.packets), current_serial, self.lag, state.dropped,
+                frames_per_packet=state.frames_per_packet, ring_capacity=state.ring_capacity))
             await self._wait(self.timing.polling_interval_sec)
 
     async def _receive_responses(self, expected: set[int], timeout_sec: float, idle_timeout_sec: float) -> _Received:
@@ -559,11 +685,26 @@ class FifoRecorder:
                 start, count = no_data
                 result.no_data.update((start + i) % UINT16_MAX for i in range(count))
                 continue
-            if layout_of(data, self.kind) is not None:
-                serial = int.from_bytes(data[1:3], 'big')
-                if serial in expected:
-                    result.packets[serial] = data
+            if len(data) < 3 or not is_fifo_data_header(data[0]):
+                continue
+            layout = layout_of(data, self.kind)
+            if layout is None:
+                self._note_unknown_packet(data)
+                continue
+            serial = int.from_bytes(data[1:3], 'big')
+            if serial in expected:
+                self.state.note_packet_layout(layout)
+                result.packets[serial] = data
         return result
+
+    def _note_unknown_packet(self, data: bytes) -> None:
+        """データのヘッダなのに長さが合わないパケットは捨てずに、収録ごとに 1 回だけ知らせる"""
+        if self._warned_unknown_packet:
+            return
+        self._warned_unknown_packet = True
+        self._report_error(RuntimeError(
+            f"FifoRecorder: unsupported FIFO data packet (header 0x{data[0]:02x}, {len(data)} bytes). "
+            "This firmware may use a packet format the SDK does not support yet."))
 
     def _absorb(self, packets: dict[int, bytes], overwrite: bool = False) -> int:
         """受け取ったパケットを格納して samples を通知する。新しく格納した数を返す"""
@@ -651,7 +792,8 @@ class FifoRecorder:
             self._emit('progress', FifoProgressInfo(
                 len(state.raw_store), len(received.packets), self._last_current_serial,
                 serial_distance(state.last_serial, target) + state.carry_over_count(), state.dropped,
-                draining=True, catchup=True))
+                draining=True, catchup=True, frames_per_packet=state.frames_per_packet,
+                ring_capacity=state.ring_capacity))
         return recovered
 
     async def _drain_loop(self, budget: DrainBudget) -> int:
@@ -678,7 +820,8 @@ class FifoRecorder:
             self._flush_loss_events(self._last_current_serial)
             self._emit('progress', FifoProgressInfo(
                 len(state.raw_store), len(received.packets), self._last_current_serial,
-                state.carry_over_count(), state.dropped, draining=True))
+                state.carry_over_count(), state.dropped, draining=True,
+                frames_per_packet=state.frames_per_packet, ring_capacity=state.ring_capacity))
         return recovered
 
     # ── 出力 ──────────────────────────────────────────────────

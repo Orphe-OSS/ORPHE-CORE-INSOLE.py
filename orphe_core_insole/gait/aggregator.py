@@ -2,7 +2,8 @@
 サブパケットを 1 歩ずつまとめ、1 歩ぶんの歩行パラメーター（GaitRow）を作る
 
 overview / stride / pronation は取りこぼし対策で 2 回ずつ届くので、step_number ごとにまとめて
-重複を除き、3 種類そろった歩だけを出す。歩の欠け（incomplete / gap / jump）の統計もここで持つ。
+重複を除き、3 種類そろった歩だけを出す。まとめたパケット（INSOLE の FW 20260924 以降）は
+1 つで 3 種類がそろうので、そのまま出す。歩の欠け（incomplete / gap / jump）の統計もここで持つ。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from ..fifo.protocol import _to_fixed
 from .packet import (
     GaitOverviewPacket,
     GaitPronationPacket,
+    GaitStepPacket,
     GaitStridePacket,
     foot_strike_to_str,
     pronation_to_str,
@@ -169,6 +171,36 @@ def build_gait_row(step_number: int, overview: GaitOverviewPacket, stride: GaitS
     )
 
 
+def split_gait_step_packet(packet: GaitStepPacket) -> tuple[GaitOverviewPacket, GaitStridePacket, GaitPronationPacket]:
+    """まとめたパケットを overview / stride / pronation の 3 つに分ける"""
+    step = packet.step_number
+    return (
+        GaitOverviewPacket(
+            step_number=step,
+            gait_type=packet.gait_type,
+            stride_direction=packet.stride_direction,
+            calorie=packet.calorie,
+            distance_m=packet.distance_m,
+            stance_phase_s=packet.stance_phase_s,
+            swing_phase_s=packet.swing_phase_s,
+        ),
+        GaitStridePacket(
+            step_number=step,
+            foot_angle=packet.foot_angle,
+            stride_x=packet.stride_x,
+            stride_y=packet.stride_y,
+            stride_z=packet.stride_z,
+        ),
+        GaitPronationPacket(
+            step_number=step,
+            landing_force=packet.landing_force,
+            pronation_x=packet.pronation_x,
+            pronation_y=packet.pronation_y,
+            pronation_z=packet.pronation_z,
+        ),
+    )
+
+
 def _csv_cell(value: float | str | None) -> str:
     if value is None:
         return ''
@@ -201,7 +233,7 @@ class GaitAggregator:
     """
     サブパケットを step_number ごとにまとめ、overview / stride / pronation がそろった歩を返す
 
-    サブパケットは複数回届くので、同じ歩は 1 回だけ出す。歩の欠け（incomplete / gap / jump）も数えて知らせる。
+    サブパケットは複数回届くので、同じ歩は 1 回だけ出す。まとめたパケットは 1 つで 3 種類がそろう。歩の欠け（incomplete / gap / jump）も数えて知らせる。
     """
 
     def __init__(self) -> None:
@@ -227,8 +259,9 @@ class GaitAggregator:
             pending_steps=len(self._pending),
         )
 
-    def add(self, packet: GaitOverviewPacket | GaitStridePacket | GaitPronationPacket) -> GaitRow | None:
-        """サブパケットを 1 つ取り込む。その歩の 3 種類がそろったら GaitRow を返す"""
+    def add(self, packet: GaitOverviewPacket | GaitStridePacket | GaitPronationPacket | GaitStepPacket
+            ) -> GaitRow | None:
+        """サブパケット（またはまとめたパケット）を 1 つ取り込む。その歩の 3 種類がそろったら GaitRow を返す"""
         step = packet.step_number
         if step in self._emitted:
             return None  # 2 回目の送信
@@ -240,7 +273,9 @@ class GaitAggregator:
 
         is_new_step = step not in self._pending
         parts = self._pending.setdefault(step, _PendingParts())
-        if isinstance(packet, GaitOverviewPacket):
+        if isinstance(packet, GaitStepPacket):
+            parts.overview, parts.stride, parts.pronation = split_gait_step_packet(packet)
+        elif isinstance(packet, GaitOverviewPacket):
             parts.overview = packet
         elif isinstance(packet, GaitStridePacket):
             parts.stride = packet

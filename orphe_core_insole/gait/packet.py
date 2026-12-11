@@ -1,9 +1,15 @@
 """
 STEP_ANALYSIS パケットの型とデコード（INSOLE の歩行解析）
 
-パケット（20 バイト、big-endian）: data[0]=51, data[1]=サブヘッダ
+従来の形式（20 バイト、big-endian）: data[0]=51, data[1]=サブヘッダ
 （0=概要 / 1=ストライド / 2=プロネーション / 4=motion）, data[2..3]=step_number。
-状態を持たない関数だけを置く。
+1 歩ぶんを 3 種類のサブパケットに分け、それぞれ 2 回ずつ送る。motion は常に届く。
+
+まとめた形式（51 バイト、big-endian。INSOLE の FW 20260924 以降）: data[0]=59,
+data[1..2]=step_number, data[3]=歩行タイプ, data[4]=ストライド方向, その後に
+概要・ストライド・プロネーションの値が続く。Step を検出したときに 1 回だけ届き、motion は無い。
+
+どちらの形式かは先頭バイトで見分ける。状態を持たない関数だけを置く。
 """
 
 from __future__ import annotations
@@ -17,9 +23,13 @@ from typing import Literal
 GAIT_PACKET_HEADER = 51
 # STEP_ANALYSIS パケットの長さ[byte]
 GAIT_PACKET_LENGTH = 20
+# 1 歩ぶんをまとめた STEP_ANALYSIS パケットのヘッダ（INSOLE の FW 20260924 以降）
+GAIT_MERGED_PACKET_HEADER = 59
+# 1 歩ぶんをまとめた STEP_ANALYSIS パケットの長さ[byte]
+GAIT_MERGED_PACKET_LENGTH = 51
 
-# 歩行タイプの分類値 → 名前
-GAIT_TYPES = ('none', 'walk', 'run', 'stance')
+# 歩行タイプの分類値 → 名前（'other' はまとめた形式でだけ届く）
+GAIT_TYPES = ('none', 'walk', 'run', 'stance', 'other')
 # ストライド方向の分類値 → 名前
 STRIDE_DIRECTIONS = ('none', 'forward', 'backward', 'inside', 'outside')
 
@@ -163,7 +173,34 @@ class GaitMotionPacket:
     subheader: int = 4
 
 
-GaitPacket = GaitOverviewPacket | GaitStridePacket | GaitPronationPacket | GaitMotionPacket
+@dataclass(frozen=True)
+class GaitStepPacket:
+    """
+    1 歩ぶんの概要・ストライド・プロネーションをまとめたパケット（ヘッダ 59、INSOLE の FW 20260924 以降）
+
+    サブヘッダが無いので subheader は None。
+    """
+
+    step_number: int
+    gait_type: str                  # 歩行タイプ（GAIT_TYPES）
+    stride_direction: str           # ストライド方向（STRIDE_DIRECTIONS）
+    calorie: float | None           # 消費カロリー
+    distance_m: float | None        # 距離[m]
+    stance_phase_s: float | None    # 立脚期[s]
+    swing_phase_s: float | None     # 遊脚期[s]
+    foot_angle: float | None        # 着地時の足の角度[deg]
+    stride_x: float | None          # ストライド X[m]
+    stride_y: float | None          # ストライド Y[m]
+    stride_z: float | None          # ストライド Z[m]
+    landing_force: float | None     # 着地の衝撃
+    pronation_x: float | None       # 着地角度 X[deg]
+    pronation_y: float | None       # プロネーション角 Y[deg]
+    pronation_z: float | None       # プロネーション角 Z[deg]
+    type: Literal['step'] = 'step'
+    subheader: None = None
+
+
+GaitPacket = GaitOverviewPacket | GaitStridePacket | GaitPronationPacket | GaitMotionPacket | GaitStepPacket
 
 
 def _decode_overview(data: bytes, step: int) -> GaitOverviewPacket:
@@ -216,15 +253,38 @@ def _decode_motion(data: bytes, step: int) -> GaitMotionPacket:
     )
 
 
+def _decode_step(data: bytes) -> GaitStepPacket:
+    return GaitStepPacket(
+        step_number=int.from_bytes(data[1:3], byteorder='big'),
+        gait_type=gait_type_to_str(data[3]),
+        stride_direction=stride_direction_to_str(data[4]),
+        calorie=_sanitize_non_negative(_f16(data, 5)),
+        distance_m=_sanitize_non_negative(_f32(data, 7)),
+        stance_phase_s=_sanitize_non_negative(_f32(data, 11)),
+        swing_phase_s=_sanitize_non_negative(_f32(data, 15)),
+        foot_angle=_sanitize(_f32(data, 19)),
+        stride_x=_sanitize(_f32(data, 23)),
+        stride_y=_sanitize(_f32(data, 27)),
+        stride_z=_sanitize(_f32(data, 31)),
+        landing_force=_sanitize_non_negative(_f32(data, 35)),
+        pronation_x=_sanitize(_f32(data, 39)),
+        pronation_y=_sanitize(_f32(data, 43)),
+        pronation_z=_sanitize(_f32(data, 47)),
+    )
+
+
 _DECODERS = {0: _decode_overview, 1: _decode_stride, 2: _decode_pronation, 4: _decode_motion}
 
 
 def decode_gait_packet(data: bytes | bytearray) -> GaitPacket | None:
     """
-    歩行解析のパケット（20 バイト）を 1 つデコードする
+    歩行解析のパケットを 1 つデコードする
 
+    先頭バイトが 59 ならまとめた形式（51 バイト）、51 なら従来の形式（20 バイト）として読む。
     歩行解析のパケットでなければ（ヘッダ違い・長さ不足・知らないサブヘッダ）None。
     """
+    if len(data) > 0 and data[0] == GAIT_MERGED_PACKET_HEADER:
+        return _decode_step(bytes(data)) if len(data) >= GAIT_MERGED_PACKET_LENGTH else None
     if len(data) < GAIT_PACKET_LENGTH or data[0] != GAIT_PACKET_HEADER:
         return None
     decoder = _DECODERS.get(data[1])

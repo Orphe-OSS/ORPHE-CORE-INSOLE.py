@@ -23,6 +23,9 @@ async def main(seconds: float, path: str):
     try:
         if not await gait.start():
             return
+        if gait.sends_only_on_steps:
+            # FW 20260924 以降は Step 検出時だけ届くので、静止中に何も来なくても正常
+            print("歩行待ち...")
         await asyncio.sleep(seconds)
     finally:
         await gait.stop()

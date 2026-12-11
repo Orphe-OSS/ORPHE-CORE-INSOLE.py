@@ -101,8 +101,9 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
     async def test_core_acc_range_rewrites_device_information(self):
         device, client = await connected(core_profile())
         await device.set_acc_range(16)
+        # 取付位置は 0xFF（FW 側の現在値を変えない）で送る
         self.assertEqual(client.writes, [(CHARACTERISTIC_DEVICE_INFORMATION_UUID,
-                                          bytes([1, 1, 200, 0, 1, 3, 4, 3, 3] + [0] * 11))])
+                                          bytes([1, 0xFF, 200, 0, 1, 3, 4, 3, 3] + [0] * 11))])
         self.assertEqual(device.device_information.range.acc, 3)
 
     async def test_core_led_commands(self):
@@ -110,7 +111,26 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
         await device.set_led(1, 2)
         await device.set_led_brightness(10)
         await device.set_lr(0)
-        self.assertEqual([w[:3] for _, w in client.writes], [b"\x02\x01\x02", b"\x01\x01\x0a", b"\x01\x00\xc8"])
+        self.assertEqual([w[:3] for _, w in client.writes], [b"\x02\x01\x02", b"\x01\xff\x0a", b"\x01\x00\xc8"])
+
+    async def test_core_reset_and_mount_position(self):
+        device, client = await connected(core_profile())
+        device.step_count.gait = 12
+        await device.reset_attitude()
+        await device.reset_analysis_logs()
+        await device.set_mount_position(3)
+        self.assertEqual([w for _, w in client.writes][:2], [b"\x03", b"\x04"])
+        self.assertEqual(client.writes[2][1][:2], b"\x01\x03")
+        self.assertEqual(device.step_count.gait, 0)
+        with self.assertRaises(ValueError):
+            await device.set_mount_position(4)
+
+    async def test_insole_reset_analysis_logs(self):
+        device, client = await connected()
+        await device.reset_analysis_logs()
+        self.assertEqual(client.writes[-1][1], b"\x04")
+        with self.assertRaises(UnsupportedOperationError):
+            await device.reset_attitude()
 
     async def test_insole_commands(self):
         device, client = await connected()
@@ -139,8 +159,6 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
         core, _ = await connected(core_profile())
         with self.assertRaises(UnsupportedOperationError):
             await core.set_data_streaming_mode(4)
-        with self.assertRaises(UnsupportedOperationError):
-            await core.set_mount_position(1)
 
     async def test_write_without_device_information(self):
         device, _ = await connected()
@@ -265,6 +283,17 @@ class TestStepAnalysis(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gait.distance, (1.5,))
         self.assertEqual(recorder.of('stride')[0].foot_angle, (10.0,))
         self.assertEqual(device.step_count.quat, 1)
+
+    async def test_merged_step_packet_is_ignored(self):
+        # INSOLE の FW 20260924 以降のまとめたパケット（先頭 59）は InsoleGait で受け取る
+        device, client = await connected(insole_profile())
+        recorder = Recorder()
+        recorder.listen(device, 'gait', 'stride', 'pronation', 'quat_distance')
+        await device.start_step_analysis_notification()
+        handler = client.notify[CHARACTERISTIC_STEP_ANALYSIS_UUID]
+        for step in (1, 0x0102, 0x0204):  # data[1] がサブヘッダ 0 / 1 / 2 に見える番号
+            await handler(None, bytearray(bytes([59]) + step.to_bytes(2, 'big') + bytes(48)))
+        self.assertEqual(recorder.names(), [])
 
 
 if __name__ == "__main__":

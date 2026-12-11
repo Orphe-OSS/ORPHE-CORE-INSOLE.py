@@ -13,25 +13,45 @@ OrpheCoreInsole — ORPHE CORE / ORPHE INSOLE 共通の BLE 通信（bleak）
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
+from .advertisement import (
+    InsoleAdvertisement,
+    advertisement_fields,
+    advertises_orphe_service,
+    decode_insole_advertisement,
+)
 from .data import PressureData, StepCount
-from .firmware import FirmwareInfo, decode_firmware_info, supports_pressure_calibration
+from .firmware import (
+    DeviceMode,
+    FirmwareInfo,
+    InsoleHardwareRevision,
+    available_modes,
+    decode_firmware_info,
+    insole_hardware_revision,
+    supports_pressure_calibration,
+)
+from .gait.packet import GAIT_MERGED_PACKET_HEADER
 from .packets import parse_step_analysis
 from .pressure import (
     PRESSURE_SENSOR_COUNT,
     PressureCalibration,
+    PressureSensorLabel,
+    PressureSensorPoint,
     decode_pressure_calibration,
     encode_pressure_calibration_request,
     is_pressure_calibration_packet,
+    pressure_sensor_labels_for,
     pressure_to_newton,
+    sensor_layout_for,
 )
 from .profiles import core as core_protocol
 from .profiles import insole as insole_protocol
-from .profiles.auto import AutoProfile
+from .profiles.auto import AutoProfile, detect_device_kind
 from .profiles.base import DeviceInformation, DeviceProfile, acc_range_index, gyro_range_index
 from .time_sync import (
     DEFAULT_TIME_SYNC_SAMPLES,
@@ -48,6 +68,8 @@ from .uuids import (
     CHARACTERISTIC_SENSOR_VALUES_UUID,
     CHARACTERISTIC_STEP_ANALYSIS_UUID,
 )
+
+logger = logging.getLogger(__name__)
 
 # on() で購読できるイベント
 SENSOR_EVENTS = ('acc', 'converted_acc', 'gyro', 'converted_gyro', 'pressure', 'converted_pressure', 'quat')
@@ -109,6 +131,7 @@ class ScanResult:
         rssi: 受信強度
         kind: 'core' / 'insole'。ORPHE のデバイスでなければ None
         device: bleak の BLEDevice
+        advertisement: INSOLE のアドバタイズから読んだ状態（バッテリー・取付位置・FW 版）。無ければ None
     """
 
     name: str | None
@@ -116,6 +139,24 @@ class ScanResult:
     rssi: int | None
     kind: str | None
     device: Any
+    advertisement: InsoleAdvertisement | None = None
+
+
+def advertised_device_kind(name: str | None, adv: Any) -> str | None:
+    """
+    スキャン結果が ORPHE のどちらのデバイスか。ORPHE のデバイスでなければ None
+
+    名前が INS で始まれば INSOLE、CR- を含めば CORE。名前で決まらなくても ORPHE の service UUID を
+    アドバタイズしていれば CORE とみなす（JS SDK の選択ダイアログと同じ扱い）。
+    """
+    if name is not None and name.startswith('INS'):
+        return 'insole'
+    if name is not None and 'CR-' in name:
+        return 'core'
+    _, service_uuids = advertisement_fields(adv)
+    if advertises_orphe_service(service_uuids):
+        return detect_device_kind(name)
+    return None
 
 
 class OrpheCoreInsole:
@@ -148,6 +189,8 @@ class OrpheCoreInsole:
         # 接続したデバイスの名前とアドレス
         self.name: str | None = None
         self.address: str | None = None
+        # 接続したときの INSOLE のアドバタイズ（バッテリー・取付位置・FW 版）。CORE・無ければ None
+        self.advertisement: InsoleAdvertisement | None = None
         self.device_information: Any = None
         self.serial_number_prev = 0
         self.step_count = StepCount()
@@ -163,6 +206,9 @@ class OrpheCoreInsole:
         self.streaming_mode: int | None = None
         # read_firmware_info() で読んだファームウェア情報
         self.firmware: FirmwareInfo | None = None
+        # INSOLE のハードウェア版（圧力センサーの配置）。read_firmware_info() で FW から決まる。
+        # 読む前と CORE では None。FW が読めない古い個体は 'INSL1.0'
+        self.hardware_revision: InsoleHardwareRevision | None = None
         # SENSOR_VALUES の notify を購読しているか
         self.sensor_values_notifying = False
         # notify を横取りする関数（キャラクタリスティックの UUID → 関数。FIFO 収録・歩行解析で使う）
@@ -173,6 +219,10 @@ class OrpheCoreInsole:
         self._pending_calibrations: dict[int, asyncio.Future[PressureCalibration]] = {}
         # 校正係数を読む間だけ、センサー値のイベントを止める
         self._mute_sensor_events = False
+        # 読み取り中の校正係数（同時に呼ばれたら共有する）
+        self._calibration_task: asyncio.Future[list[PressureCalibration | None] | None] | None = None
+        # connect() のたびに増える。古い接続で読んだ校正係数を捨てるのに使う
+        self._connection_generation = 0
 
     # ── イベント ──────────────────────────────────────────────
 
@@ -180,6 +230,15 @@ class OrpheCoreInsole:
     def kind(self) -> str:
         """'core' / 'insole'。自動判別で接続前なら 'auto'"""
         return self.profile.kind
+
+    @property
+    def available_modes(self) -> tuple[DeviceMode, ...]:
+        """
+        このデバイスで使える取得モード（STREAMING_* / STEP_ANALYSIS / FIFO など）
+
+        read_firmware_info() で読んだ FW のリリース日で絞る。FW を読んでいなければ絞らない。接続前は空。
+        """
+        return available_modes(self.kind, self.firmware)
 
     def on(self, event: str, callback: Callable[..., Any]) -> Callable[[], None]:
         """
@@ -220,18 +279,25 @@ class OrpheCoreInsole:
             timeout: スキャン時間[s]
             all_devices: True なら ORPHE 以外のデバイスも返す
         """
-        auto = AutoProfile()
         results = []
         for device, adv in (await self._discover(timeout)).values():
-            if not all_devices and not self._requested_profile.matches_name(device.name):
+            kind = advertised_device_kind(device.name, adv)
+            if not all_devices and not self._is_target(device.name, kind):
                 continue
-            kind = None
-            if auto.core.matches_name(device.name):
-                kind = 'core'
-            elif auto.insole.matches_name(device.name):
-                kind = 'insole'
-            results.append(ScanResult(device.name, device.address, adv.rssi, kind, device))
+            manufacturer_data, _ = advertisement_fields(adv)
+            advertisement = decode_insole_advertisement(manufacturer_data) if kind == 'insole' else None
+            results.append(ScanResult(device.name, device.address, getattr(adv, 'rssi', None), kind, device,
+                                      advertisement))
         return results
+
+    def _is_target(self, name: str | None, kind: str | None) -> bool:
+        """スキャン結果が、接続しようとしているプロファイルに合うか（名前か、ORPHE の service UUID で判定した種別）"""
+        if self._requested_profile.matches_name(name):
+            return True
+        if kind is None:
+            return False
+        requested = self._requested_profile.kind
+        return requested == 'auto' or requested == kind
 
     async def connect(self, address: str | None = None,
                       timeout: float = DEFAULT_SCAN_TIMEOUT_SEC) -> bool:
@@ -239,21 +305,22 @@ class OrpheCoreInsole:
         スキャンしてデバイスに接続する
 
         Args:
-            address: 接続するデバイスのアドレス。省略するとプロファイルに合う名前の
-                最初に見つかったデバイスに接続する（CORE は CR-*、INSOLE は INS*）
+            address: 接続するデバイスのアドレス。省略するとプロファイルに合う最初に見つかったデバイスに接続する
+                （CORE は CR-* か ORPHE の service UUID をアドバタイズするデバイス、INSOLE は INS*）
             timeout: スキャン時間[s]
         Returns:
             接続できたら True
         """
         self._log(f"Scanning for {self._requested_profile.label} BLE device...[address specified: {address}]")
         target = None
-        for device, _adv in (await self._discover(timeout)).values():
+        target_adv = None
+        for device, adv in (await self._discover(timeout)).values():
             if address is not None:
                 if device.address == address:
-                    target = device
+                    target, target_adv = device, adv
                     break
-            elif self._requested_profile.matches_name(device.name):
-                target = device
+            elif self._is_target(device.name, advertised_device_kind(device.name, adv)):
+                target, target_adv = device, adv
                 break
 
         if target is None:
@@ -266,6 +333,11 @@ class OrpheCoreInsole:
 
         self.name = target.name
         self.address = target.address
+        manufacturer_data, _ = advertisement_fields(target_adv)
+        self.advertisement = (decode_insole_advertisement(manufacturer_data)
+                              if self.profile.kind == 'insole' else None)
+        self._connection_generation += 1
+        self.pressure_calibrations = None
         self.client = self._client_factory(target)
         await self.client.connect()
         if not self.client.is_connected:
@@ -375,6 +447,9 @@ class OrpheCoreInsole:
         """
         ファームウェア情報を読む。読んだ値は self.firmware にも保存する
 
+        INSOLE では FW からハードウェア版（圧力センサーの配置）も判定し、self.hardware_revision に入れる。
+        connect() は FW を読まないので、配置を使うときはこれを先に呼ぶ。
+
         Returns:
             FirmwareInfo。キャラクタリスティックが無い・形式が違う FW では None
         """
@@ -384,7 +459,20 @@ class OrpheCoreInsole:
         except Exception:  # noqa: BLE001 (古い FW にはキャラクタリスティックが無い)
             data = b''
         self.firmware = decode_firmware_info(data)
+        if self.kind == 'insole':
+            self.hardware_revision = insole_hardware_revision(self.firmware)
+            self._log(f"圧力配置: {self.hardware_revision}（FW {self.firmware.name if self.firmware else '不明'}）")
         return self.firmware
+
+    @property
+    def sensor_layout(self) -> tuple[PressureSensorPoint, ...] | None:
+        """hardware_revision に合った圧力センサーの座標（右足基準）。read_firmware_info() 前と CORE では None"""
+        return sensor_layout_for(self.hardware_revision) if self.hardware_revision else None
+
+    @property
+    def pressure_sensor_labels(self) -> tuple[PressureSensorLabel, ...] | None:
+        """hardware_revision に合った ch1〜6 の呼び名。read_firmware_info() 前と CORE では None"""
+        return pressure_sensor_labels_for(self.hardware_revision) if self.hardware_revision else None
 
     # ── 時刻 ─────────────────────────────────────────────────
 
@@ -438,28 +526,51 @@ class OrpheCoreInsole:
         await self._write(core_protocol.build_led_write(is_on, pattern))
 
     async def set_led_brightness(self, brightness: int) -> None:
-        """LED の明るさを 0-255 で設定する（CORE）。ほかの設定は読み直した値のまま書き込む"""
+        """
+        LED の明るさを 0-255 で設定する（CORE）
+
+        ほかの設定は読み直した値のまま書き込む。取付位置は 0xFF（FW 側の現在値を変えない）で送る。
+        """
         self._require_kind('core', 'set_led_brightness')
         core_protocol.validate_led_brightness(brightness)
         di = await self.read_device_information()
-        await self._write(core_protocol.build_device_information_write(di, led=brightness))
+        profile = self._resolved_profile()
+        assert isinstance(profile, core_protocol.CoreProfile)
+        await self._write(profile.build_led_brightness_write(di, brightness))
 
     async def set_lr(self, lr: int) -> None:
-        """左右を 0 or 1 で設定する（CORE）"""
+        """左右を 0 or 1 で設定する（CORE）。足背の取付も指定するなら set_mount_position()"""
         self._require_kind('core', 'set_lr')
         core_protocol.validate_lr(lr)
         di = await self.read_device_information()
         await self._write(core_protocol.build_device_information_write(di, lr=lr))
 
+    async def reset_attitude(self) -> None:
+        """姿勢（クォータニオンの計算）をリセットする（CORE）"""
+        self._require_kind('core', 'reset_attitude')
+        await self._write(core_protocol.build_reset_attitude_write())
+
+    async def reset_analysis_logs(self) -> None:
+        """デバイスの解析ログ（歩数など）をリセットする。手元の歩数（self.step_count）も 0 に戻す"""
+        self._resolved_profile()
+        self.step_count = StepCount()
+        await self._write(core_protocol.build_reset_analysis_logs_write())
+
     # ── INSOLE だけのコマンド ─────────────────────────────────
 
     async def set_mount_position(self, mount_position: int) -> None:
         """
-        マウント位置を設定する（INSOLE）
+        取付位置を設定する
 
         Args:
-            mount_position: 0=足底・左、1=足底・右、2=足背・左、3=足背・右
+            mount_position: 0..3。bit0 が左右（0 = 左 / 1 = 右）、bit1 が足底 / 足背
+                （INSOLE: 0=足底・左、1=足底・右、2=足背・左、3=足背・右）
         """
+        if self.profile.kind == 'core':
+            core_protocol.validate_mount_position(mount_position)
+            di = await self.read_device_information()
+            await self._write(core_protocol.build_device_information_write(di, lr=mount_position))
+            return
         self._require_kind('insole', 'set_mount_position')
         insole_protocol.validate_mount_position(mount_position)
         di = await self.read_device_information()
@@ -579,13 +690,39 @@ class OrpheCoreInsole:
         INSOLE の個体別圧力校正係数を 6ch ぶん読み、self.pressure_calibrations に保存する（INSOLE）
 
         FW が圧力を含む streaming mode（3 / 4）のときだけ応答するので、それ以外なら読む間だけ 4 にする。
-        応答が無い ch と、FW に値が書かれていない ch は None（その ch は固定式で換算する）。
+        応答が無い ch と、FW に値が書かれていない ch は None（その ch は既定式で換算する）。
+        読み終わるまで self.pressure_calibrations は前の値のまま。同時に呼ぶと 1 回の読み取りを共有する。
+        INSOLE 以外で呼んだとき以外は例外を出さない。
 
         Returns:
-            ch ごとの係数。FW が非対応（リリース日 20260428 より前）・FW 情報が読めないときは None
+            ch ごとの係数。FW が非対応（リリース日 20260428 より前）・FW 情報が読めない・
+            1ch も応答が無い・途中で失敗したときは None
         """
         self._require_kind('insole', 'read_pressure_calibrations')
-        self.pressure_calibrations = None
+        if self._calibration_task is None or self._calibration_task.done():
+            self._calibration_task = asyncio.ensure_future(
+                self._refetch_pressure_calibrations(timeout_sec, retries))
+        return await asyncio.shield(self._calibration_task)
+
+    async def _refetch_pressure_calibrations(self, timeout_sec: float,
+                                             retries: int) -> list[PressureCalibration | None] | None:
+        generation = self._connection_generation
+        try:
+            calibrations = await self._fetch_pressure_calibrations(timeout_sec, retries)
+        except Exception as exc:  # noqa: BLE001 — 取れなければ既定式で換算する
+            logger.warning("圧力校正: 取得に失敗しました。既定式で換算します: %s", exc)
+            calibrations = None
+        # 取得中に接続し直した（別の接続になった）なら、古い結果で上書きしない
+        if generation != self._connection_generation:
+            return self.pressure_calibrations
+        self.pressure_calibrations = calibrations
+        return calibrations
+
+    async def _fetch_pressure_calibrations(self, timeout_sec: float,
+                                           retries: int) -> list[PressureCalibration | None] | None:
+        if not self.is_connected():
+            logger.info("圧力校正: 未接続のため読みません。既定式で換算します")
+            return None
         firmware = self.firmware or await self.read_firmware_info()
         if not supports_pressure_calibration(firmware):
             return None
@@ -599,21 +736,34 @@ class OrpheCoreInsole:
             await self.start_sensor_values_notification()
         try:
             calibrations: list[PressureCalibration | None] = []
+            calibrated = placeholder = missing = 0
             for sensor_index in range(PRESSURE_SENSOR_COUNT):
                 received = None
                 for _ in range(retries):
                     received = await self._request_pressure_calibration(sensor_index, timeout_sec)
                     if received is not None:
                         break
-                calibrations.append(None if received is None or received.is_placeholder else received)
+                if received is None:
+                    missing += 1
+                    logger.info("圧力校正 ch%d: 応答なし（%d 回）。既定式で換算", sensor_index, retries)
+                    calibrations.append(None)
+                elif received.is_placeholder:
+                    placeholder += 1
+                    logger.info("圧力校正 ch%d: 未書込（func 0・係数すべて 1.0）。既定式で換算", sensor_index)
+                    calibrations.append(None)
+                else:
+                    calibrated += 1
+                    logger.info("圧力校正 ch%d: 個体別係数 %s", sensor_index, received)
+                    calibrations.append(received)
+            logger.info("圧力校正: 個体別係数 %dch / 未書込 %dch / 応答なし %dch", calibrated, placeholder, missing)
         finally:
             if started_notify:
                 await self.stop_sensor_values_notification()
                 self._mute_sensor_events = False
             if previous_mode is not None and previous_mode not in (3, 4):
                 await self.set_data_streaming_mode(previous_mode)
-        self.pressure_calibrations = calibrations
-        return calibrations
+        # 1ch も応答がなければ非対応・切断とみなす
+        return None if missing == PRESSURE_SENSOR_COUNT else calibrations
 
     async def _request_pressure_calibration(self, sensor_index: int, timeout_sec: float) -> PressureCalibration | None:
         future: asyncio.Future[PressureCalibration] = asyncio.get_running_loop().create_future()
@@ -622,6 +772,9 @@ class OrpheCoreInsole:
             await self.write_command(encode_pressure_calibration_request(sensor_index))
             return await asyncio.wait_for(future, timeout_sec)
         except asyncio.TimeoutError:
+            return None
+        except Exception as exc:  # noqa: BLE001 — 書けなかった ch は無応答と同じ扱い
+            logger.debug("圧力校正 ch%d: 要求を書けませんでした: %s", sensor_index, exc)
             return None
         finally:
             if self._pending_calibrations.get(sensor_index) is future:
@@ -640,12 +793,12 @@ class OrpheCoreInsole:
         """
         圧力の ADC 値を [N] にした PressureData を返す
 
-        read_pressure_calibrations() で読んだ係数がある ch はそれを使い、無い ch は固定式
-        （mV に直して c1·exp(c2·mV) + c3）で換算する。
+        read_pressure_calibrations() で読んだ係数がある ch はそれを使い、無い ch は全 ch 共通の既定式
+        （ADC 生値 x で 2.77942·exp(0.00235·x) + 4.14411、x ≤ 240 は 0）で換算する。
         """
         calibrations = self.pressure_calibrations
         converted = PressureData()
-        converted.values = [pressure_to_newton(raw, calibrations[i] if calibrations else None)
+        converted.values = [pressure_to_newton(raw, calibrations[i] if calibrations else None, i)
                             for i, raw in enumerate(pressure.values)]
         converted.timestamp = pressure.timestamp
         converted.serial_number = pressure.serial_number
@@ -653,7 +806,14 @@ class OrpheCoreInsole:
         return converted
 
     def handle_step_analysis(self, data: bytes | bytearray) -> None:
-        """STEP_ANALYSIS パケットを 1 つ処理する"""
+        """
+        STEP_ANALYSIS パケットを 1 つ処理する
+
+        INSOLE の FW 20260924 以降が送る 1 歩ぶんをまとめたパケット（先頭 59）はサブヘッダを持たず、
+        gait / stride / pronation イベントの形にならないので無視する（InsoleGait で受け取る）。
+        """
+        if self.kind == 'insole' and len(data) > 0 and data[0] == GAIT_MERGED_PACKET_HEADER:
+            return
         result = parse_step_analysis(data, self.step_count)
         if result is not None:
             self._emit(*result)

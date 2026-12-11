@@ -1,10 +1,10 @@
 """
 JS 版（ORPHE Core-Insole.js）の FIFO 実装との一致確認
 
-JS 版のリポジトリ（orphe-device）がこのリポジトリと同じ階層にあり、node 22 以上があるときだけ動く
+JS 版のリポジトリ（ORPHE-CORE-INSOLE.js）がこのリポジトリと同じ階層にあり、node 22 以上があるときだけ動く
 （場所は ORPHE_CORE_INSOLE_JS_DIR で変えられる）。同じ入力を JS 版の関数に通し、
-INSOLE の 0x36 パケットの CSV・デコード結果と、ループ状態の遷移が一致することを確かめる。
-CORE（8×12B）は JS 版が対応していないので比べない。
+INSOLE の 0x36（4 サンプル）・0x3A（8 サンプル）パケットの CSV・デコード結果、ループ状態の遷移、
+圧力の換算（既定式・個体別係数）が一致することを確かめる。
 """
 
 from __future__ import annotations
@@ -18,16 +18,17 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from orphe_core_insole.fifo.protocol import INSOLE_LAYOUTS, FifoScale, decode_fifo_packet, raw_store_to_csv
+from orphe_core_insole.fifo.protocol import FifoScale, decode_fifo_packet, layout_of, raw_store_to_csv
 from orphe_core_insole.fifo.state import FifoLoopState
 from orphe_core_insole.pressure import (
     PressureCalibration,
     decode_pressure_calibration,
+    default_pressure_to_newton,
     legacy_pressure_to_newton,
     pressure_to_newton,
 )
 
-JS_DIR = Path(os.environ.get('ORPHE_CORE_INSOLE_JS_DIR', Path(__file__).resolve().parents[2] / 'orphe-device'))
+JS_DIR = Path(os.environ.get('ORPHE_CORE_INSOLE_JS_DIR', Path(__file__).resolve().parents[2] / 'ORPHE-CORE-INSOLE.js'))
 NODE = shutil.which('node')
 
 JS_SCRIPT = r"""
@@ -40,7 +41,7 @@ const input = JSON.parse(readFileSync(0, 'utf8'));
 
 const toView = (hex) => new DataView(Uint8Array.from(Buffer.from(hex, 'hex')).buffer);
 const store = new Map(input.packets.map(([serial, hex]) => [serial, toView(hex)]));
-const decoded = input.packets.map(([, hex]) => decodeFifoPacket(toView(hex)).samples.map((s) => [
+const decoded = input.packets.map(([, hex]) => decodeFifoPacket(toView(hex), 'insole').samples.map((s) => [
   s.serial_number, s.packet_number, s.t,
   [s.converted_gyro.x, s.converted_gyro.y, s.converted_gyro.z],
   [s.converted_acc.x, s.converted_acc.y, s.converted_acc.z],
@@ -53,7 +54,7 @@ for (const op of input.ops) {
   if (op[0] === 'range') trace.push(state.calcRequestRange(op[1], op[2], op[3]));
   else trace.push(state.updateAfterResponse(new Set(op[1]), new Set(op[2]), op[3], op[4]));
   trace.push([state.lastSerial, state.carryOver.map((pair) => [...pair]), state.dropped, state.resyncPending,
-              state.lossEvents.map((e) => [e.reason, e.dropped])]);
+              state.lossEvents.map((e) => [e.reason, e.dropped]), state.noAccumulatedCount, state.lastKnownSerial]);
 }
 const calibrations = input.calibrations.map((c) => (c ? { func: c[0], coefficients: c[1] } : null));
 const decodedCalibrations = input.calibrationPackets.map((hex) => {
@@ -62,7 +63,8 @@ const decodedCalibrations = input.calibrationPackets.map((hex) => {
 });
 const newton = input.adc.map((raw, i) => [
   calib.legacyPressureToNewton(raw),
-  calib.pressureToNewton(raw, calibrations[i % 6]),
+  calib.pressureToNewton(raw, calibrations[i % 6], i % 6),
+  calib.defaultPressureToNewton(raw, i % 6),
 ]);
 process.stdout.write(JSON.stringify({
   csv: rawStoreToCSV(store), csvCalibrated: rawStoreToCSV(store, calibrations),
@@ -72,14 +74,16 @@ process.stdout.write(JSON.stringify({
 
 
 def random_packet(rng: random.Random, serial: int) -> bytes:
-    data = bytearray(rng.randrange(256) for _ in range(104))
-    data[0] = 0x36
+    eight = rng.random() < 0.5  # 0x3A（8 サンプル・200B）も混ぜる
+    frames = 8 if eight else 4
+    data = bytearray(rng.randrange(256) for _ in range(8 + 24 * frames))
+    data[0] = 0x3A if eight else 0x36
     data[1:3] = serial.to_bytes(2, 'big')
     data[3:6] = bytes([rng.randrange(24), rng.randrange(60), rng.randrange(60)])
     data[6:8] = rng.randrange(1000).to_bytes(2, 'big')
     if rng.random() < 0.2:
         data[8:14] = bytes(6)  # 0 と -0 の表記を確かめる
-    for frame in range(4):
+    for frame in range(frames):
         for ch in range(6):
             o = 8 + frame * 24 + 12 + 2 * ch
             data[o] &= 0x0F  # 圧力の ADC は 12 ビット（巨大な値では exp の最下位ビットが JS と違いうる）
@@ -91,7 +95,8 @@ def random_ops(rng: random.Random) -> list[list]:
     current = rng.randrange(65536)
     for _ in range(400):
         current = (current + rng.choice((0, 5, 40, 200, 1600))) % 65536
-        ops.append(['range', current, rng.randrange(0, 1600), rng.choice((0, 50, 200))])
+        accumulated = 0 if rng.random() < 0.4 else rng.randrange(0, 1600)  # 0 は蓄積数を返さない FW の判定を通す
+        ops.append(['range', current, accumulated, rng.choice((0, 50, 200))])
         start = rng.randrange(65536)
         size = rng.randrange(0, 60)
         serials = [(start + i) % 65536 for i in range(size)]
@@ -110,7 +115,8 @@ def run_python_ops(ops: list[list]) -> list:
         else:
             trace.append(state.update_after_response(set(op[1]), set(op[2]), op[3], op[4]))
         trace.append([state.last_serial, [list(pair) for pair in state.carry_over], state.dropped,
-                      state.resync_pending, [[event.reason, event.dropped] for event in state.loss_events]])
+                      state.resync_pending, [[event.reason, event.dropped] for event in state.loss_events],
+                      state.no_accumulated_count, state.last_known_serial])
     return trace
 
 
@@ -146,7 +152,7 @@ class TestFifoJsParity(unittest.TestCase):
         self.assertEqual(raw_store_to_csv(dict(packets), 'insole', scale), js['csv'])
 
         decoded = [[[s.serial_number, s.packet_number, s.t, list(s.gyro), list(s.acc), list(s.pressure)]
-                    for s in decode_fifo_packet(data, INSOLE_LAYOUTS[0x36], scale)] for _, data in packets]
+                    for s in decode_fifo_packet(data, layout_of(data, 'insole'), scale)] for _, data in packets]
         self.assertEqual(decoded, js['decoded'])
 
         self.assertEqual(run_python_ops(ops), js['trace'])
@@ -165,12 +171,12 @@ class TestFifoJsParity(unittest.TestCase):
                 [result[0], result[1].func, [finite(v) for v in result[1].coefficients]] if result else None)
         js_calibrations = [[c[0], c[1], [finite(v) for v in c[2]]] if c else None for c in js['decodedCalibrations']]
         self.assertEqual(decoded_calibrations, js_calibrations)
-        newton = [[legacy_pressure_to_newton(raw), pressure_to_newton(raw, py_calibrations[i % 6])]
-                  for i, raw in enumerate(adc)]
+        newton = [[legacy_pressure_to_newton(raw), pressure_to_newton(raw, py_calibrations[i % 6], i % 6),
+                   default_pressure_to_newton(raw, i % 6)] for i, raw in enumerate(adc)]
         # exp の最下位ビットは Python（OS の数学ライブラリ）と JS（V8）で違いうるので、相対 1e-12 で比べる
-        for (py_legacy, py_calibrated), (js_legacy, js_calibrated) in zip(newton, js['newton'], strict=True):
-            self.assertTrue(math.isclose(py_legacy, js_legacy, rel_tol=1e-12, abs_tol=0))
-            self.assertTrue(math.isclose(py_calibrated, js_calibrated, rel_tol=1e-12, abs_tol=0))
+        for py_values, js_values in zip(newton, js['newton'], strict=True):
+            for py_value, js_value in zip(py_values, js_values, strict=True):
+                self.assertTrue(math.isclose(py_value, js_value, rel_tol=1e-12, abs_tol=0), (py_value, js_value))
 
 
 if __name__ == '__main__':

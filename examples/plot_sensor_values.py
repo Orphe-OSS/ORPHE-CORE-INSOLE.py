@@ -55,6 +55,13 @@ async def main():
         await device.set_acc_range(16)
     else:
         await device.set_data_streaming_mode(4)
+        if show_pressure:
+            # FW から圧力センサーの配置（INSL1.0 / INSL1.1）を判定し、凡例を部位名にする
+            await device.read_firmware_info()
+            for index, (line, label) in enumerate(zip(lines, device.pressure_sensor_labels or ())):
+                line.set_label(f'{index + 1} {label.en}')
+            ax.legend()
+            ax.set_title(f'Pressure ({device.hardware_revision})')
     await device.start_sensor_values_notification()
 
     # FuncAnimation は変数に持っておかないと描画されない

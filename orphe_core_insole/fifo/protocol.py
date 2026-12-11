@@ -14,7 +14,8 @@ BLE の手順（コマンドは DEVICE_INFORMATION に write、応答は SENSOR_
 
 データパケットのレイアウト（サンプルはパケットの先頭ほど新しい）:
     INSOLE 0x36: 4 サンプル × 24B（gyro 3, acc 3, 圧力 6）= 104B
-    CORE   0x36: 8 サンプル × 12B（gyro 3, acc 3）= 104B（FW 20260905 以降）
+    INSOLE 0x3A: 8 サンプル × 24B（gyro 3, acc 3, 圧力 6）= 200B（FW 20260924.1 以降）
+    CORE   0x36: 8 サンプル × 12B（gyro 3, acc 3）= 104B
 
 FIFO にクォータニオンは入らない。サンプリングは IMU（LSM6DSOX）の実測 ODR 約 208Hz。
 """
@@ -50,15 +51,21 @@ SUB_STOP_MONITOR = 0x06
 RESP_STATUS = 0x35
 RESP_NO_DATA_SUB = 0x02
 HEADER_DATA = 0x36
+# INSOLE FW 20260924.1 以降のデータパケットのヘッダ（200B・8 サンプル）
+HEADER_DATA_8 = 0x3A
 
 # 1 回のデータ要求に載せられる (start, count) の組数（FW は固定 30 組で読む）
 FIFO_RE_REQUEST_DATA_NUM = 30
 # 1 回の要求で頼むシリアル数の上限
 MAX_DATA_NUMBER_REQUESTED_AT_ONCE = 200
-# 次のループへ持ち越す再要求の上限。超えたぶんは回復不能として計上する
-FIFO_MAX_CARRY_OVER_SERIALS = 100
-# FW のリングバッファの保持件数の目安。これ以上遅れると古いサンプルが上書きされる
+# 次のループへ持ち越す再要求の上限。超えたぶんは回復不能として計上する。
+# 100 だと 8 サンプル形式（約 26 packet/s）では約 3.8 秒の取りこぼしで溢れ、まだ FW に残っていて
+# 回収できるぶんまで捨ててしまうので 600（4 サンプル形式で約 12 秒、8 サンプル形式で約 23 秒）
+FIFO_MAX_CARRY_OVER_SERIALS = 600
+# FW のリングバッファの保持件数の目安。これ以上遅れると古いサンプルが上書きされる（104B 形式）
 FIFO_RING_BUFFER_CAPACITY = 1500
+# INSOLE 8 サンプル形式の保持件数の目安（FW リング 780 packet から余裕を取った値）
+FIFO_RING_BUFFER_CAPACITY_8 = 750
 # stop() 後の回収フェーズで、無音をどれだけ許すか[s]。データが届く間は延長し、× 10 で打ち切る
 DEFAULT_DRAIN_TIMEOUT_SEC = 3.0
 FIFO_CATCHUP_MAX_BUDGET_FACTOR = 10
@@ -92,18 +99,31 @@ class FifoLayout:
     samples: int        # 1 パケットのサンプル数
     sample_size: int    # 1 サンプルのバイト数
     has_pressure: bool
+    # 追従遅れがこれを超えたぶんを回復不能として扱う上限 packet 数
+    ring_capacity: int = FIFO_RING_BUFFER_CAPACITY
 
     @property
     def packet_size(self) -> int:
         return 8 + self.samples * self.sample_size
 
 
+INSOLE_FIFO_LAYOUT = FifoLayout(HEADER_DATA, 4, 24, True)
+INSOLE_FIFO_LAYOUT_8 = FifoLayout(HEADER_DATA_8, 8, 24, True, FIFO_RING_BUFFER_CAPACITY_8)
+CORE_FIFO_LAYOUT = FifoLayout(HEADER_DATA, 8, 12, False)
+
+# 8 サンプル形式（0x3A）は INSOLE だけ。CORE は 104B 形式だけを受け付ける
 INSOLE_LAYOUTS = {
-    HEADER_DATA: FifoLayout(HEADER_DATA, 4, 24, True),
+    HEADER_DATA: INSOLE_FIFO_LAYOUT,
+    HEADER_DATA_8: INSOLE_FIFO_LAYOUT_8,
 }
 CORE_LAYOUTS = {
-    HEADER_DATA: FifoLayout(HEADER_DATA, 8, 12, False),
+    HEADER_DATA: CORE_FIFO_LAYOUT,
 }
+
+
+def is_fifo_data_header(header: int) -> bool:
+    """データパケットのヘッダ（0x36 / 0x3A）なら True"""
+    return header in (HEADER_DATA, HEADER_DATA_8)
 
 
 def layouts_for(kind: str) -> Mapping[int, FifoLayout]:
@@ -131,7 +151,11 @@ def u16(data: bytes | bytearray, at: int) -> int:
 
 
 def polynomial_pressure_to_newton(x: float, n: int) -> float:
-    """圧力の ADC 値を N に換算する（校正係数が無いときの ch ごとの固定多項式。n は 1..6、負値は 0）"""
+    """
+    圧力の ADC 値を N に換算する ch ごとの固定多項式（n は 1..6、負値は 0）
+
+    非推奨。v0.1 までの既定式で、SDK 内では使っていない。既定の換算は pressure.default_pressure_to_newton()。
+    """
     x = float(x)  # 浮動小数点で累乗する
     if n == 1:
         y = 6.31278e-11 * x ** 4 - 2.33093e-07 * x ** 3 + 3.27825e-04 * x ** 2 - 1.63373e-01 * x + 2.25012e01
@@ -371,9 +395,9 @@ def packet_to_csv_rows(data: bytes | bytearray, layout: FifoLayout, scale: FifoS
 
 
 def _csv_pressure(raw: int, index: int, calibrations: Sequence[PressureCalibration | None] | None) -> float:
-    if calibrations is not None:
-        return pressure_to_newton(raw, calibrations[index])
-    return polynomial_pressure_to_newton(raw, index + 1)
+    """個体別係数がある ch はそれで、無い ch は全 ch 共通の既定式で N に換算する"""
+    calibration = calibrations[index] if calibrations is not None and index < len(calibrations) else None
+    return pressure_to_newton(raw, calibration, index)
 
 
 def raw_store_to_csv(raw_store: Mapping[int, bytes], kind: str, scale: FifoScale,
