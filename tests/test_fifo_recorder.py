@@ -85,6 +85,82 @@ class TestCollect(unittest.IsolatedAsyncioTestCase):
         csv = fifo.to_csv().splitlines()
         self.assertEqual(len(csv), 1 + 4 * fifo.collected_count)
 
+    async def test_insole_8_samples_0x3a(self):
+        # INSOLE FW 20260924.1 以降の 200B・8 サンプル形式
+        device, client, fifo, events = await self.collect(header=0x3A, release_date=20260924)
+        self.assert_complete(fifo, client, events)
+        self.assertEqual(len(events.samples), 8 * fifo.collected_count)
+        self.assertEqual((fifo.frames_per_packet, fifo.ring_capacity), (8, 750))
+        self.assertEqual(fifo.to_csv().splitlines()[1].count(','), 13)
+        self.assertEqual(len(fifo.to_csv().splitlines()), 1 + 8 * fifo.collected_count)
+        self.assertGreater(fifo.notify_stats.get('3a:200', 0), 0)
+
+    async def test_progress_reports_layout(self):
+        device, _client = await connect()
+        fifo = recorder(device)
+        progress = []
+        fifo.on('progress', progress.append)
+        self.assertTrue(await fifo.start())
+        await asyncio.sleep(0.4)
+        await fifo.stop()
+        received = [p for p in progress if p.frames_per_packet is not None]
+        self.assertTrue(received)
+        self.assertEqual((received[0].frames_per_packet, received[0].ring_capacity), (4, 1500))
+
+    async def test_core_firmware_without_accumulated_count(self):
+        # CORE の 20260905.1 より前は蓄積数を返さない。シリアルが進むのを見て現在のシリアルから要求を始める
+        _device, client, fifo, events = await self.collect(kind='core', release_date=20260125,
+                                                           reports_accumulated=False)
+        self.assertTrue(fifo.state.no_accumulated_count)
+        serials = sorted(fifo.state.raw_store)
+        self.assertGreater(len(serials), 5)
+        self.assertEqual(serials, list(range(serials[0], serials[0] + len(serials))))
+        self.assertEqual(fifo.dropped_count, 0)
+        self.assertEqual(events.errors, [])
+
+    async def test_unknown_data_packet_is_reported_once(self):
+        device, client = await connect()
+        fifo = recorder(device)
+        events = Events(fifo)
+        original = client._respond_data
+
+        def respond(data):
+            # ヘッダはデータだが長さが合わない（未対応の形式）
+            return [packet[:100] if packet[0] == 0x36 else packet for packet in original(data)]
+
+        client._respond_data = respond
+        self.assertTrue(await fifo.start())
+        await asyncio.sleep(0.4)
+        await fifo.stop()
+        unknown = [e for e in events.errors if 'unsupported FIFO data packet' in str(e)]
+        self.assertEqual(len(unknown), 1)
+        self.assertIn('0x36, 100 bytes', str(unknown[0]))
+        self.assertEqual(fifo.collected_count, 0)
+
+    async def test_checkpoint_summary(self):
+        device, client = await connect(drop=lambda serial, attempt: attempt == 1 and serial % 5 == 0)
+        fifo = recorder(device)
+        self.assertTrue(await fifo.start())
+        await asyncio.sleep(0.3)
+        checkpoint = fifo.create_checkpoint()
+        self.assertIsNotNone(checkpoint.serial)
+        await asyncio.sleep(0.3)
+        await fifo.stop()
+        summary = fifo.summarize_since(checkpoint)
+        self.assertTrue(summary.available)
+        self.assertGreater(summary.expected, 0)
+        self.assertEqual(summary.received, summary.expected)  # 取りこぼしは再要求で回収済み
+        self.assertEqual((summary.missing, summary.dropped, summary.missing_rate), (0, 0, 0.0))
+        self.assertEqual(summary.first, (checkpoint.serial + 1) % 65536)
+        self.assertEqual(summary.last, fifo.state.last_serial)
+        self.assertEqual(sorted(fifo.serials_since(checkpoint)),
+                         [(checkpoint.serial + i) % 65536 for i in range(1, summary.expected + 1)])
+        # reset() / start() をまたいだ checkpoint は使えない
+        fifo.reset()
+        self.assertFalse(fifo.summarize_since(checkpoint).available)
+        self.assertEqual(fifo.serials_since(checkpoint), [])
+        self.assertFalse(fifo.summarize_since(None).available)
+
     async def test_core_8x12_and_restores_realtime_mode(self):
         _device, client, fifo, events = await self.collect(kind='core')
         self.assert_complete(fifo, client, events)
@@ -185,11 +261,11 @@ class TestCollect(unittest.IsolatedAsyncioTestCase):
 class TestStartFailures(unittest.IsolatedAsyncioTestCase):
 
     async def test_old_firmware_is_refused(self):
-        device, client = await connect(kind='core', release_date=20260904)
+        device, client = await connect(kind='core', release_date=20260124)
         fifo = recorder(device)
         events = Events(fifo)
         self.assertFalse(await fifo.start())
-        self.assertIn('20260905', str(events.errors[0]))
+        self.assertIn('20260125', str(events.errors[0]))
         self.assertEqual(client.writes, [])
 
     async def test_unknown_firmware_tries_anyway(self):

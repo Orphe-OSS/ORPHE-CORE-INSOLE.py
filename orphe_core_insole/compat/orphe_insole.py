@@ -119,3 +119,34 @@ class Orphe(LegacyOrphe):
             await super().set_data_streaming_mode(mode)
         except ValueError as error:
             print(error)
+
+    # ── JS SDK の compat（OrpheInsole）にある機能 ──────────────
+
+    @property
+    def pressure_calibration(self) -> list[Any] | None:
+        """読んだ個体別圧力校正係数（index = ch 0..5）。読んでいない・非対応 FW なら None"""
+        return self.pressure_calibrations
+
+    async def get_pressure_calibration(self, timeout_sec: float = 1.0) -> list[Any] | None:
+        """接続中に圧力校正係数を読み直す。例外は出さない。読めなければ None（圧力は既定式で換算する）"""
+        try:
+            return await self.read_pressure_calibrations(timeout_sec=timeout_sec)
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def get_firmware_version(self) -> str | None:
+        """
+        ファームウェアのバージョン
+
+        アドバタイズで受け取っていればその版（'major.minor.patch'）、無ければ FW 情報のビルド名。
+        どちらも無ければ None。例外は出さない。
+        """
+        if self.advertisement is not None:
+            return self.advertisement.version
+        firmware = self.firmware
+        if firmware is None and self.is_connected():
+            try:
+                firmware = await self.read_firmware_info()
+            except Exception:  # noqa: BLE001
+                firmware = None
+        return firmware.name if firmware is not None else None

@@ -1,7 +1,7 @@
 """
 FIFO（ところてん）で欠損なく収録して CSV に保存する
 
-CORE は FW 20260905 以降、INSOLE は FW 20260510 以降が必要。
+CORE は FW 20260125 以降、INSOLE は FW 20260510 以降が必要。
 
     python examples/fifo_record.py 30 capture.csv   # 30 秒収録
 """

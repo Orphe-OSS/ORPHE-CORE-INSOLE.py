@@ -20,6 +20,7 @@ from .protocol import (
     FIFO_CATCHUP_MAX_BUDGET_FACTOR,
     FIFO_MAX_CARRY_OVER_SERIALS,
     FIFO_RING_BUFFER_CAPACITY,
+    FifoLayout,
     UINT16_MAX,
     FifoRequestRange,
     build_requests_from_serials,
@@ -89,9 +90,28 @@ class FifoLoopState:
         self.loss_events: list[FifoLossEvent] = []
         # last_serial が None なのが再同期によるものか（開始直後と区別する）
         self.resync_pending = False
+        # 現在のシリアル番号の応答で、1 以上の蓄積数を見たことがあるか
+        self.saw_accumulated = False
+        # 未同期のまま蓄積数 0 を最初に見たときの現在のシリアル番号（蓄積数を返さない FW の判定用）
+        self.first_serial_seen: int | None = None
+        # FW が蓄積数を返さない（CORE 3.0 の 20260905.1 より前）と判定したか。
+        # True の間は、未同期のとき現在のシリアル 1 件から要求を始める
+        self.no_accumulated_count = False
+        # 最後に要求し終えていたシリアル番号（再同期で last_serial が None になっても残す）
+        self.last_known_serial: int | None = None
         # 収録範囲の起点と、起点からの最大距離
         self.first_stored_serial: int | None = None
         self.stored_span_max = 0
+        # 追従遅れがこれを超えたぶんを回復不能とする上限 packet 数。最初のデータパケットの形式で決まる
+        # （INSOLE 8 サンプル形式は 750）。開始時は FW バッファを消去するので、決まる前に上限へ届くことはない
+        self.ring_capacity = FIFO_RING_BUFFER_CAPACITY
+        # 1 パケットのサンプル数（INSOLE 4 / 8、CORE 8。未受信なら None）
+        self.frames_per_packet: int | None = None
+
+    def note_packet_layout(self, layout: FifoLayout) -> None:
+        """受信したデータパケットの形式に ring_capacity / frames_per_packet を合わせる"""
+        self.frames_per_packet = layout.samples
+        self.ring_capacity = layout.ring_capacity
 
     def carry_over_count(self) -> int:
         return sum(count for _, count in self.carry_over)
@@ -141,12 +161,30 @@ class FifoLoopState:
 
     def calc_request_range(self, current_serial: int, accumulated: int, max_new_request: int) -> tuple[int, int]:
         """新しく要求する (開始シリアル, 件数)"""
+        if self.last_serial is not None:
+            self.last_known_serial = self.last_serial
         if self.last_serial is None:
+            # 蓄積数を返さない FW（CORE 3.0 の 20260905.1 より前）は蓄積数が常に 0 で、そのままだと
+            # 収録が始まらない。「蓄積数を一度も見ていないのにシリアルだけ進む」ことで見分け、
+            # 現在のシリアル 1 件から要求を始める（蓄積数を返す FW の「まだ何も溜まっていない」とは区別する）
+            legacy_lost = 0
+            if accumulated > 0:
+                self.saw_accumulated = True
+            elif not self.saw_accumulated:
+                if self.first_serial_seen is None:
+                    self.first_serial_seen = current_serial
+                elif current_serial != self.first_serial_seen:
+                    self.no_accumulated_count = True
+            if accumulated == 0 and self.no_accumulated_count:
+                accumulated = 1
+                # 再同期では取り残した件数を FW から聞けないので、最後に要求済みだったシリアルからの距離で数える
+                if self.resync_pending and self.last_known_serial is not None:
+                    legacy_lost = max(0, serial_distance(self.last_known_serial, current_serial) - 1)
             request_size = min(accumulated, max_new_request)
             # 再同期のときは直近 request_size 件だけ要求するので、それより古いバックログは失われる。
             # 開始直後（resync_pending=False）はバッファを消去済みなので欠損ではない
             if self.resync_pending:
-                lost = max(0, accumulated - request_size)
+                lost = max(0, accumulated - request_size) + legacy_lost
                 if lost > 0:
                     self.dropped += lost
                     self.loss_events.append(FifoLossEvent('resync_backlog', lost))
@@ -155,9 +193,9 @@ class FifoLoopState:
             return start, request_size
 
         need = serial_distance(self.last_serial, current_serial)
-        if need > FIFO_RING_BUFFER_CAPACITY:
+        if need > self.ring_capacity:
             # 遅れすぎてリングバッファが上書きされたぶんは回復できない
-            skip = need - FIFO_RING_BUFFER_CAPACITY
+            skip = need - self.ring_capacity
             self.last_serial = (self.last_serial + skip) % UINT16_MAX
             self.carry_over = []
             self.dropped += skip
@@ -168,6 +206,9 @@ class FifoLoopState:
     def update_after_response(self, ble_loss: set[int], new_no_data: set[int],
                               start_serial: int, request_size: int) -> Literal['resync', 'ok']:
         """応答を受けて last_serial と carry_over を進める"""
+        # 要求し終えた範囲の末尾を覚えておく（no-data で再同期しても、ここまでは carry_over / fw_nodata 側で計上済み）
+        if request_size > 0:
+            self.last_known_serial = (start_serial + request_size - 1) % UINT16_MAX
         if ble_loss:
             self.carry_over += build_requests_from_serials(ble_loss)
             pending = self.carry_over_count()

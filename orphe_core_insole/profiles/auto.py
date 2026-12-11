@@ -15,9 +15,13 @@ from .core import CoreProfile
 from .insole import InsoleProfile
 
 
+# INSOLE のデバイス名の接頭辞（アドバタイズ名は INS...）
+INSOLE_NAME_PREFIX = 'INS'
+
+
 def detect_device_kind(name: str | None) -> DeviceKind:
-    """デバイス名に `INS` を含めば INSOLE、それ以外（名前が取れない場合を含む）は CORE"""
-    return 'insole' if name is not None and "INS" in name else 'core'
+    """デバイス名が `INS` で始まれば INSOLE、それ以外（名前が取れない場合を含む）は CORE（JS SDK と同じ）"""
+    return 'insole' if name is not None and name.startswith(INSOLE_NAME_PREFIX) else 'core'
 
 
 class AutoProfile:

@@ -138,16 +138,27 @@ class FakeBLEDevice:
 
 
 class FakeAdvertisement:
-    def __init__(self, rssi: int) -> None:
+    def __init__(self, rssi: int, manufacturer_data: dict[int, bytes] | None = None,
+                 service_uuids: list[str] | None = None) -> None:
         self.rssi = rssi
+        self.manufacturer_data = manufacturer_data or {}
+        self.service_uuids = service_uuids or []
 
 
-def fake_discover(*devices: tuple[str | None, str]):
-    """BleakScanner.discover(return_adv=True) の代わり"""
+def fake_discover(*devices: tuple[Any, ...]):
+    """
+    BleakScanner.discover(return_adv=True) の代わり
+
+    devices は (名前, アドレス) か (名前, アドレス, manufacturer_data, service_uuids)
+    """
 
     async def discover(timeout: float) -> dict[str, tuple[FakeBLEDevice, FakeAdvertisement]]:
-        return {address: (FakeBLEDevice(name, address), FakeAdvertisement(-50))
-                for name, address in devices}
+        result = {}
+        for name, address, *extra in devices:
+            manufacturer_data = extra[0] if len(extra) > 0 else None
+            service_uuids = extra[1] if len(extra) > 1 else None
+            result[address] = (FakeBLEDevice(name, address), FakeAdvertisement(-50, manufacturer_data, service_uuids))
+        return result
 
     return discover
 
@@ -246,7 +257,9 @@ class SimulatedClient(FakeClient):
             if data[1] != 2:
                 self.mode = data[1]
         elif data[0] == 0x01 and self.kind == 'core':
-            self.state[1], self.state[4], self.state[8], self.state[9] = data[1], data[2], data[7], data[8]
+            if data[1] != 0xFF:  # 0xFF は取付位置を変えない
+                self.state[1] = data[1]
+            self.state[4], self.state[8], self.state[9] = data[2], data[7], data[8]
         elif data[0] == 0x09 and self.kind == 'insole':
             self.state[1], self.state[8], self.state[9] = data[1], data[7], data[8]
 

@@ -220,7 +220,7 @@ class TestFifo(CliCase):
         code, _, err = self.run_cli('fifo', '--device', 'core', '--duration', '0.2')
         self.assertEqual(code, 1)
         self.assertIn('FIFO を開始できませんでした', err)
-        self.assertIn('20260905', err)
+        self.assertIn('20260125', err)
 
 
 class TestCheck(CliCase):

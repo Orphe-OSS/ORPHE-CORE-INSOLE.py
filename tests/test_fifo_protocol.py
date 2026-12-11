@@ -10,6 +10,7 @@ from orphe_core_insole.fifo.protocol import (
     FIFO_CSV_HEADER_IMU,
     FIFO_CSV_HEADER_PRESSURE,
     FIFO_FRAME_INTERVAL_MS,
+    INSOLE_FIFO_LAYOUT_8,
     INSOLE_LAYOUTS,
     FifoScale,
     _to_fixed,
@@ -30,6 +31,7 @@ from orphe_core_insole.fifo.protocol import (
 )
 from orphe_core_insole.fifo.state import DrainBudget, FifoLoopState, FifoLossEvent
 from orphe_core_insole.firmware import decode_firmware_info, supports_fifo
+from orphe_core_insole.pressure import default_pressure_to_newton
 
 
 class TestConversion(unittest.TestCase):
@@ -128,6 +130,10 @@ class TestDecode(unittest.TestCase):
     def test_insole_4(self):
         self.check_layout('insole', 0x36, 4)
 
+    def test_insole_8_0x3a(self):
+        self.check_layout('insole', 0x3A, 8)
+        self.assertEqual(len(build_fifo_packet('insole', 0x3A, 1, 0)), 200)
+
     def test_core_8x12(self):
         self.check_layout('core', 0x36, 8)
 
@@ -140,6 +146,12 @@ class TestDecode(unittest.TestCase):
         self.assertIsNone(layout_of(bytes([0x37]) + core_packet[1:], 'core'))  # 知らないヘッダ
         self.assertIsNone(layout_of(insole_packet[:-1], 'insole'))
         self.assertIsNone(layout_of(bytes([0x35, 0x02]), 'insole'))
+        # 8 サンプル形式（0x3A・200B）は INSOLE だけ
+        insole_8 = build_fifo_packet('insole', 0x3A, 1, 0)
+        self.assertIs(layout_of(insole_8, 'insole'), INSOLE_FIFO_LAYOUT_8)
+        self.assertEqual(INSOLE_FIFO_LAYOUT_8.ring_capacity, 750)
+        self.assertIsNone(layout_of(insole_8, 'core'))
+        self.assertIsNone(layout_of(insole_8[:104], 'insole'))
 
 
 class TestCsv(unittest.TestCase):
@@ -151,6 +163,16 @@ class TestCsv(unittest.TestCase):
         self.assertTrue(rows[0].startswith('7, 12:00:00:998,     0.49,    -0.49,     0.21,   0.0000'))
         self.assertTrue(rows[1].startswith('7, 12:00:01:003,'))
         self.assertEqual(len(rows[0].split(', ')), 14)
+
+    def test_pressure_without_calibrations_uses_default_formula(self):
+        # JS SDK v0.4.0 と同じ全 ch 共通の既定式（ADC 生値 ≤ 240 は 0）
+        packet = build_fifo_packet('insole', 0x36, 1000, 0)
+        rows = packet_to_csv_rows(packet, INSOLE_LAYOUTS[0x36], FifoScale())
+        pressure = [float(v) for v in rows[0].split(', ')[8:]]
+        raw = [(1000 + j) % 4096 for j in range(6)]
+        self.assertEqual(pressure, [float(_to_fixed(default_pressure_to_newton(v), 4)) for v in raw])
+        low = packet_to_csv_rows(build_fifo_packet('insole', 0x36, 100, 0), INSOLE_LAYOUTS[0x36], FifoScale())
+        self.assertEqual([float(v) for v in low[0].split(', ')[8:]], [0.0] * 6)
 
     def test_core_rows_have_no_pressure(self):
         rows = packet_to_csv_rows(build_fifo_packet('core', 0x36, 7, 0), CORE_LAYOUTS[0x36], FifoScale())
@@ -198,12 +220,45 @@ class TestLoopState(unittest.TestCase):
     def test_carry_over_overflow_then_resync_backlog(self):
         state = FifoLoopState()
         state.last_serial = 0
-        self.assertEqual(state.update_after_response(set(range(1, 102)), set(), 1, 150), 'resync')
-        self.assertEqual((state.dropped, state.last_serial, state.resync_pending), (101, None, True))
-        self.assertEqual(state.calc_request_range(500, 300, 200), (301, 200))
-        self.assertEqual(state.dropped, 201)
-        self.assertEqual(state.loss_events, [FifoLossEvent('carryover_overflow', 101),
+        # 上限（600）以下なら持ち越す
+        self.assertEqual(state.update_after_response(set(range(1, 601)), set(), 1, 700), 'ok')
+        self.assertEqual(state.carry_over_count(), 600)
+        self.assertEqual(state.update_after_response({1000}, set(), 701, 300), 'resync')
+        self.assertEqual((state.dropped, state.last_serial, state.resync_pending), (601, None, True))
+        self.assertEqual(state.calc_request_range(1500, 300, 200), (1301, 200))
+        self.assertEqual(state.dropped, 701)
+        self.assertEqual(state.loss_events, [FifoLossEvent('carryover_overflow', 601),
                                              FifoLossEvent('resync_backlog', 100)])
+
+    def test_ring_capacity_follows_packet_layout(self):
+        state = FifoLoopState()
+        state.note_packet_layout(INSOLE_FIFO_LAYOUT_8)
+        self.assertEqual((state.frames_per_packet, state.ring_capacity), (8, 750))
+        state.last_serial = 0
+        self.assertEqual(state.calc_request_range(1000, 0, 200), (251, 200))
+        self.assertEqual(state.loss_events, [FifoLossEvent('ring_overflow', 250)])
+
+    def test_firmware_without_accumulated_count(self):
+        state = FifoLoopState()
+        # 蓄積数 0 でシリアルが動かない間は「まだ溜まっていない」
+        self.assertEqual(state.calc_request_range(100, 0, 200), (0, 0))
+        self.assertEqual(state.calc_request_range(100, 0, 200), (0, 0))
+        self.assertFalse(state.no_accumulated_count)
+        # シリアルだけ進んだ → 蓄積数を返さない FW。現在のシリアル 1 件から始める
+        self.assertEqual(state.calc_request_range(105, 0, 200), (105, 1))
+        self.assertTrue(state.no_accumulated_count)
+        state.update_after_response(set(), set(), 105, 1)
+        self.assertEqual(state.last_serial, 105)
+        # 再同期では最後に要求済みだったシリアルからの距離で取り残しを数える
+        state.update_after_response(set(), {106}, 106, 5)
+        self.assertEqual(state.calc_request_range(120, 0, 200), (120, 1))
+        self.assertEqual(state.loss_events, [FifoLossEvent('resync_backlog', 9)])
+
+    def test_firmware_with_accumulated_count_is_not_legacy(self):
+        state = FifoLoopState()
+        self.assertEqual(state.calc_request_range(100, 0, 200), (0, 0))
+        self.assertEqual(state.calc_request_range(110, 10, 200), (101, 10))
+        self.assertFalse(state.no_accumulated_count)
 
     def test_new_no_data_resyncs_but_keeps_carry_over(self):
         state = FifoLoopState()
@@ -255,8 +310,8 @@ class TestFirmware(unittest.TestCase):
         self.assertIsNone(decode_firmware_info(bytes(23)))  # 日付が 0
 
     def test_supports_fifo(self):
-        self.assertTrue(supports_fifo('core', decode_firmware_info(firmware_name(20260905))))
-        self.assertFalse(supports_fifo('core', decode_firmware_info(firmware_name(20260904))))
+        self.assertTrue(supports_fifo('core', decode_firmware_info(firmware_name(20260125))))
+        self.assertFalse(supports_fifo('core', decode_firmware_info(firmware_name(20260124))))
         self.assertTrue(supports_fifo('insole', decode_firmware_info(firmware_name(20260510))))
         self.assertIsNone(supports_fifo('insole', None))
 

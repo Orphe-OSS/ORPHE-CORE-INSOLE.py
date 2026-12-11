@@ -11,7 +11,7 @@ from helpers import SimulatedClient, firmware_name
 from orphe_core_insole.uuids import CHARACTERISTIC_FIRMWARE_NAME_UUID, CHARACTERISTIC_SENSOR_VALUES_UUID
 
 # (デバイス種別, ヘッダ) → (サンプル数, 1 サンプルのバイト数)
-LAYOUTS = {('insole', 0x36): (4, 24), ('core', 0x36): (8, 12)}
+LAYOUTS = {('insole', 0x36): (4, 24), ('insole', 0x3A): (8, 24), ('core', 0x36): (8, 12)}
 
 
 def expected_raw(serial: int, index: int, acc_z: int = 2048
@@ -51,16 +51,19 @@ class FifoClient(SimulatedClient):
         release_date: GET_FW_NAME のリリース日（None なら読めない）
         ack_drop: 落とす ACK の sub と回数
         max_write: 1 回で書ける長さ。超えた書き込みは届かない（macOS の応答なし書き込みと同じ）
+        reports_accumulated: False なら現在のシリアル番号の応答の蓄積数を常に 0 にする（CORE の 20260905.1 より前の FW）
     """
 
     def __init__(self, device: Any = None, *, kind: str = 'insole', header: int = 0x36,
                  packets_per_sec: float | None = None, drop: Callable[[int, int], bool] | None = None,
                  ring_capacity: int = 1500, release_date: int | None = 20260901,
                  ack_drop: dict[int, int] | None = None, max_write: int | None = None,
-                 calibrations: list[tuple[int, tuple[float, ...]] | None] | None = None) -> None:
+                 calibrations: list[tuple[int, tuple[float, ...]] | None] | None = None,
+                 reports_accumulated: bool = True) -> None:
         # 対応 FW は校正係数の要求に応答する（既定は全 ch 未書き込み）
         super().__init__(device, kind, calibrations=calibrations if calibrations is not None else [None] * 6)
         self.header = header
+        self.reports_accumulated = reports_accumulated
         self.packets_per_sec = packets_per_sec or 208 / LAYOUTS[(kind, header)][0]
         self.drop = drop or (lambda serial, attempt: False)
         self.ring_capacity = ring_capacity
@@ -152,8 +155,11 @@ class FifoClient(SimulatedClient):
         elif sub == 0x01:
             last = (self.next_serial - 1) % 65536
             watermark = 1 if len(self.ring) >= self.ring_capacity else 0
+            accumulated = len(self.ring) if self.reports_accumulated else 0
+            if not self.reports_accumulated:
+                watermark = 0
             self._notify([bytes([0x35, 0x01]) + last.to_bytes(2, 'big') + bytes([watermark])
-                          + len(self.ring).to_bytes(2, 'big')])
+                          + accumulated.to_bytes(2, 'big')])
         elif sub == 0x02:
             self._notify(self._respond_data(bytes(self.di_buffer)))
 

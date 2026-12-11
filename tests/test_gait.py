@@ -4,9 +4,10 @@ import asyncio
 import struct
 import unittest
 
-from helpers import INSOLE_DEVICE_INFORMATION, FakeClient, fake_discover
+from helpers import INSOLE_DEVICE_INFORMATION, FakeClient, fake_discover, firmware_name
 
-from orphe_core_insole import OrpheCoreInsole, insole_profile
+from orphe_core_insole import OrpheCoreInsole, core_profile, insole_profile
+from orphe_core_insole.firmware import decode_firmware_info, sends_step_analysis_only_on_steps
 from orphe_core_insole.gait import (
     GAIT_CSV_HEADER,
     GaitAggregator,
@@ -16,13 +17,14 @@ from orphe_core_insole.gait import (
     GaitPronationPacket,
     GaitStepGap,
     GaitStepNumberJump,
+    GaitStepPacket,
     GaitStridePacket,
     InsoleGait,
     decode_gait_packet,
     gait_row_to_csv,
 )
 from orphe_core_insole.gait.aggregator import build_gait_row, step_distance
-from orphe_core_insole.uuids import CHARACTERISTIC_STEP_ANALYSIS_UUID
+from orphe_core_insole.uuids import CHARACTERISTIC_FIRMWARE_NAME_UUID, CHARACTERISTIC_STEP_ANALYSIS_UUID
 
 
 def f32(value: float) -> bytes:
@@ -56,6 +58,15 @@ def step_packets(step):
     return [overview_packet(step), stride_packet(step), pronation_packet(step)]
 
 
+def merged_step_packet(step, gait_type=1, direction=1, calorie_bits=0x3E00, distance=12.5, stance=0.5, swing=0.25,
+                       foot_angle=5.5, x=3, y=4, z=0, landing=1.25, px=-5, py=-9.4000005, pz=2):
+    """INSOLE の FW 20260924 以降の 1 歩ぶんをまとめたパケット（ヘッダ 59、51 バイト）"""
+    return (bytes([59]) + u16(step) + bytes([gait_type, direction]) + u16(calorie_bits)
+            + f32(distance) + f32(stance) + f32(swing)
+            + f32(foot_angle) + f32(x) + f32(y) + f32(z)
+            + f32(landing) + f32(px) + f32(py) + f32(pz))
+
+
 class TestDecode(unittest.TestCase):
 
     def test_decodes_each_subheader(self):
@@ -87,6 +98,36 @@ class TestDecode(unittest.TestCase):
         self.assertEqual(decode_gait_packet(stride_packet(1, foot_angle=-12.5)).foot_angle, -12.5)
         self.assertIsNone(decode_gait_packet(pronation_packet(1, landing=-1)).landing_force)
         self.assertIsNone(decode_gait_packet(stride_packet(1, x=float('nan'))).stride_x)
+
+    def test_decodes_merged_step_packet(self):
+        data = merged_step_packet(300)
+        self.assertEqual(len(data), 51)
+        packet = decode_gait_packet(data)
+        self.assertIsInstance(packet, GaitStepPacket)
+        self.assertEqual((packet.type, packet.subheader, packet.step_number), ('step', None, 300))
+        self.assertEqual((packet.gait_type, packet.stride_direction), ('walk', 'forward'))
+        self.assertEqual(packet.calorie, 1.5)
+        self.assertEqual((packet.distance_m, packet.stance_phase_s, packet.swing_phase_s), (12.5, 0.5, 0.25))
+        self.assertEqual((packet.foot_angle, packet.stride_x, packet.stride_y, packet.stride_z), (5.5, 3, 4, 0))
+        self.assertEqual((packet.landing_force, packet.pronation_x, packet.pronation_z), (1.25, -5, 2))
+        self.assertAlmostEqual(packet.pronation_y, -9.4, places=5)
+
+    def test_merged_step_packet_other_type_and_sanitize(self):
+        self.assertEqual(decode_gait_packet(merged_step_packet(1, gait_type=4)).gait_type, 'other')
+        self.assertEqual(decode_gait_packet(merged_step_packet(1, gait_type=5)).gait_type, 'unknown')
+        packet = decode_gait_packet(merged_step_packet(1, stance=-1, distance=-1, landing=-1,
+                                                       foot_angle=-12.5, x=float('nan')))
+        self.assertIsNone(packet.stance_phase_s)
+        self.assertIsNone(packet.distance_m)
+        self.assertIsNone(packet.landing_force)
+        self.assertIsNone(packet.stride_x)
+        self.assertEqual(packet.foot_angle, -12.5)
+        self.assertEqual(packet.swing_phase_s, 0.25)
+
+    def test_short_merged_step_packet_is_none(self):
+        self.assertIsNone(decode_gait_packet(merged_step_packet(1)[:50]))
+        # 20 バイトあっても先頭が 59 なら従来の形式としては読まない
+        self.assertIsNone(decode_gait_packet(bytes([59]) + overview_packet(1)[1:]))
 
     def test_not_gait_packet_is_none(self):
         self.assertIsNone(decode_gait_packet(bytes(19)))
@@ -186,6 +227,28 @@ class TestAggregator(unittest.TestCase):
             GaitIncompleteStep(step_number=1, missing=('overview', 'pronation')),
         ])
 
+    def test_merged_step_packet_is_one_row_and_duplicates_are_ignored(self):
+        aggregator = GaitAggregator()
+        row = feed(aggregator, merged_step_packet(10))
+        self.assertEqual(row, build_gait_row(10, decode_gait_packet(overview_packet(10)),
+                                             decode_gait_packet(stride_packet(10)),
+                                             decode_gait_packet(pronation_packet(10))))
+        self.assertIsNone(feed(aggregator, merged_step_packet(10)))
+        stats = aggregator.stats()
+        self.assertEqual((stats.completed_steps, stats.incomplete_steps, stats.pending_steps), (1, 0, 0))
+
+    def test_merged_step_packet_gap(self):
+        aggregator = GaitAggregator()
+        losses = []
+        aggregator.on_step_loss = losses.append
+        feed(aggregator, merged_step_packet(1))
+        feed(aggregator, merged_step_packet(4))
+        self.assertEqual(losses, [GaitStepGap(steps=(2, 3), count=2)])
+        for step in range(5, 20):
+            feed(aggregator, merged_step_packet(step))
+        stats = aggregator.stats()
+        self.assertEqual((stats.completed_steps, stats.incomplete_steps, stats.gap_steps), (17, 0, 2))
+
     def test_step_distance(self):
         self.assertEqual(step_distance(65534, 2), 4)
         self.assertEqual(step_distance(2, 65534), 65532)
@@ -210,11 +273,28 @@ class TestAggregator(unittest.TestCase):
             '5,walk,forward,12.5000,,0.2500,,,,5.5000,3,4,0,5,1.2500,-5,heelStrike,-9.4000,neutral,2,1.5000')
 
 
-async def connected(**kwargs):
+class FirmwareClient(FakeClient):
+    """GET_FW_NAME を読める FakeClient（release_date が None なら読めない FW）"""
+
+    def __init__(self, device, device_information, release_date=None):
+        super().__init__(device, device_information)
+        self.release_date = release_date
+        self.firmware_reads = 0
+
+    async def read_gatt_char(self, uuid):
+        if uuid == CHARACTERISTIC_FIRMWARE_NAME_UUID:
+            self.firmware_reads += 1
+            if self.release_date is None:
+                raise RuntimeError("characteristic not found")
+            return bytearray(firmware_name(self.release_date))
+        return await super().read_gatt_char(uuid)
+
+
+async def connected(release_date=None, **kwargs):
     clients = []
 
     def factory(ble_device):
-        client = FakeClient(ble_device, INSOLE_DEVICE_INFORMATION)
+        client = FirmwareClient(ble_device, INSOLE_DEVICE_INFORMATION, release_date)
         clients.append(client)
         return client
 
@@ -258,6 +338,51 @@ class TestInsoleGait(unittest.IsolatedAsyncioTestCase):
         await gait.stop()
         self.assertFalse(gait.is_running)
         self.assertNotIn(CHARACTERISTIC_STEP_ANALYSIS_UUID, client.notify)
+
+    async def test_merged_step_packet_emits_row_per_notification(self):
+        device, client = await connected(release_date=20260924)
+        gait = InsoleGait(device)
+        rows, transports = [], []
+        gait.on('gait', rows.append)
+        gait.on('transport', transports.append)
+        self.assertTrue(await gait.start())
+        self.assertTrue(gait.sends_only_on_steps)
+        await notify(client, merged_step_packet(1))
+        await notify(client, merged_step_packet(1))  # 同じ歩の再送
+        await notify(client, merged_step_packet(2, gait_type=4))
+
+        self.assertEqual([(row.step_number, row.gait_type) for row in rows], [(1, 'walk'), (2, 'other')])
+        self.assertEqual((transports[0].header, transports[0].subheader, transports[0].valid), (59, None, True))
+        diagnostics = gait.diagnostics()
+        self.assertTrue(diagnostics.sends_only_on_steps)
+        self.assertEqual((diagnostics.valid_packets, diagnostics.step_loss.completed_steps), (3, 2))
+        await gait.stop()
+
+    async def test_start_reads_firmware_once(self):
+        for release_date, expected in ((20260923, False), (20260924, True), (None, False)):
+            device, client = await connected(release_date=release_date)
+            gait = InsoleGait(device)
+            self.assertFalse(gait.sends_only_on_steps)  # start() 前は FW を読んでいない
+            self.assertTrue(await gait.start())
+            self.assertEqual(gait.sends_only_on_steps, expected, release_date)
+            await gait.stop()
+            await gait.start()
+            await gait.stop()
+            # 読めた FW は読み直さない
+            self.assertEqual(client.firmware_reads, 1 if release_date is not None else 2, release_date)
+
+    def test_sends_step_analysis_only_on_steps(self):
+        def firmware(release_date):
+            return decode_firmware_info(firmware_name(release_date))
+
+        self.assertFalse(sends_step_analysis_only_on_steps('insole', firmware(20260923)))
+        self.assertTrue(sends_step_analysis_only_on_steps('insole', firmware(20260924)))
+        self.assertTrue(sends_step_analysis_only_on_steps('insole', firmware(20270101)))
+        self.assertFalse(sends_step_analysis_only_on_steps('insole', None))
+        self.assertFalse(sends_step_analysis_only_on_steps('core', firmware(20260924)))
+        device = OrpheCoreInsole(core_profile(), verbose=False)
+        device.firmware = firmware(20260924)
+        self.assertFalse(InsoleGait(device).sends_only_on_steps)
 
     async def test_invalid_packet_is_counted_and_reported_once(self):
         device, client = await connected()

@@ -11,15 +11,21 @@ from .aggregator import (
     GaitStepLossStats,
     GaitStepNumberJump,
     gait_row_to_csv,
+    split_gait_step_packet,
 )
 from .analyzer import GAIT_EVENTS, GaitDiagnostics, GaitTransportInfo, InsoleGait
 from .packet import (
+    GAIT_MERGED_PACKET_HEADER,
+    GAIT_MERGED_PACKET_LENGTH,
+    GAIT_PACKET_HEADER,
+    GAIT_PACKET_LENGTH,
     GAIT_TYPES,
     STRIDE_DIRECTIONS,
     GaitMotionPacket,
     GaitOverviewPacket,
     GaitPacket,
     GaitPronationPacket,
+    GaitStepPacket,
     GaitStridePacket,
     decode_gait_packet,
 )
@@ -27,6 +33,10 @@ from .packet import (
 __all__ = [
     'GAIT_CSV_HEADER',
     'GAIT_EVENTS',
+    'GAIT_MERGED_PACKET_HEADER',
+    'GAIT_MERGED_PACKET_LENGTH',
+    'GAIT_PACKET_HEADER',
+    'GAIT_PACKET_LENGTH',
     'GAIT_TYPES',
     'STRIDE_DIRECTIONS',
     'GaitAggregator',
@@ -42,9 +52,11 @@ __all__ = [
     'GaitStepLossInfo',
     'GaitStepLossStats',
     'GaitStepNumberJump',
+    'GaitStepPacket',
     'GaitStridePacket',
     'GaitTransportInfo',
     'InsoleGait',
     'decode_gait_packet',
     'gait_row_to_csv',
+    'split_gait_step_packet',
 ]

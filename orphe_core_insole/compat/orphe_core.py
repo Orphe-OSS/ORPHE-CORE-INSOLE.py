@@ -63,7 +63,8 @@ class Orphe(LegacyOrphe):
     """ORPHE CORE の BLE 通信を行うクラス（公開版互換）"""
 
     def __init__(self, **kwargs: Any) -> None:
-        super().__init__(CoreProfile(), **kwargs)
+        # ORPHE-CORE.py と同じバイト列を書く（取付位置は読み直した値をそのまま書く）
+        super().__init__(CoreProfile(keep_mount_position_on_write=False), **kwargs)
 
     async def scan_all_devices(self) -> list[Any]:
         """すべての BLE デバイスをスキャンして BLEDevice のリストを返す"""
@@ -87,3 +88,7 @@ class Orphe(LegacyOrphe):
             await super().set_lr(lr)
         except ValueError as error:
             print(error)
+
+    async def reset_motion_sensor_attitude(self) -> None:
+        """姿勢（クォータニオンの計算）をリセットする（JS SDK の resetMotionSensorAttitude と同じ）"""
+        await self.reset_attitude()

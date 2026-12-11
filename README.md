@@ -21,7 +21,7 @@ asyncio.run(main())
 ## 特長
 
 - CORE / INSOLE を同じクラス・同じコールバックで扱える。デバイス差分は `orphe_core_insole/profiles/` だけにある
-- 接続したデバイスの名前で CORE / INSOLE を自動判別（`CR-*` は CORE、`INS*` は INSOLE）
+- 接続したデバイスの名前で CORE / INSOLE を自動判別（`INS` で始まれば INSOLE、`CR-*` か ORPHE の service UUID をアドバタイズするデバイスは CORE）
 
 ## 動作環境
 
@@ -113,7 +113,7 @@ await device.disconnect()
 | `quat` | `QuatData` | 両方（INSOLE の streaming mode 3 は無し） |
 | `pressure` | `PressureData`（6ch の ADC 値） | INSOLE |
 | `converted_pressure` | `PressureData`（6ch の圧力 [N]。下の「圧力の換算」参照） | INSOLE |
-| `gait` / `stride` / `pronation` / `quat_distance` | 歩行解析（`start_step_analysis_notification()`。INSOLE は下の `InsoleGait` がおすすめ） | 両方 |
+| `gait` / `stride` / `pronation` / `quat_distance` | 歩行解析（`start_step_analysis_notification()`。INSOLE は下の `InsoleGait` がおすすめ。INSOLE の FW 20260924 以降のまとめた形式はこのイベントでは出ず、`InsoleGait` で受け取る） | 両方 |
 | `sensor_values` | `SensorValuesPacket`（1 パケットぶんのサンプル。個別のイベントのあとに届く） | 両方 |
 | `lost_data` | 直前と今回のシリアル番号 | 両方 |
 | `disconnect` | なし | 両方 |
@@ -128,11 +128,17 @@ await device.disconnect()
 | `set_acc_range(2 / 4 / 8 / 16)` | ○ | ○ |
 | `set_gyro_range(250 / 500 / 1000 / 2000)` | ○ | ○ |
 | `set_led(is_on, pattern)` / `set_led_brightness(0-255)` / `set_lr(0 / 1)` | ○ | - |
-| `set_mount_position(0-3)` | - | ○ |
+| `set_mount_position(0-3)` | ○ | ○ |
+| `reset_attitude()`（姿勢のリセット） | ○ | - |
+| `reset_analysis_logs()`（歩数などの解析ログのリセット） | ○ | ○ |
 | `set_data_streaming_mode(1 / 3 / 4)` | - | ○ |
 | `read_pressure_calibrations()` | - | ○ |
 
 範囲外の値は `ValueError`、接続中のデバイスで使えないメソッドは `UnsupportedOperationError` になります。
+
+CORE でレンジ・LED の明るさを書くときは、JS SDK と同じく取付位置に 0xFF（FW 側の値を変えない）を送ります。`compat` の `Orphe` は ORPHE-CORE.py と同じく、読み直した取付位置をそのまま書きます。
+
+`device.available_modes` は、`read_firmware_info()` で読んだ FW で使える取得モード（`STREAMING_4` / `STEP_ANALYSIS` / `FIFO` など）を返します。FW を読んでいなければ絞りません。
 
 INSOLE の streaming mode は 1 = quat・gyro・acc（200Hz）、3 = gyro・acc・圧力（200Hz）、4 = quat・gyro・acc・圧力（100Hz）です。
 
@@ -151,6 +157,17 @@ if await fifo.start():                          # 未対応の FW などでは F
     print(fifo.collected_count, fifo.dropped_count)  # dropped_count が 0 なら欠損なし
 ```
 
+| FW | データパケット |
+|---|---|
+| CORE 20260125 以降 | ヘッダ 0x36・104 バイト・8 サンプル。20260905 より前の FW は蓄積数を返さないので、シリアル番号が進むのを見て現在のシリアルから要求を始める |
+| INSOLE 20260510 以降 | ヘッダ 0x36・104 バイト・4 サンプル |
+| INSOLE 20260924.1 以降 | ヘッダ 0x3A・200 バイト・8 サンプル（追従の遅れの上限は 750 パケット） |
+
+- `fifo.frames_per_packet` / `fifo.ring_capacity` で受け取っている形式がわかります。`progress` イベントにも入ります。
+- `fifo.notify_stats` は届いた notify の内訳です（`{'3a:200': 950, ...}`）。0 件で終わったときの切り分けに使います。
+- 形式に合わないデータパケットが届くと、収録ごとに 1 回 `error` イベントで知らせます。
+- `checkpoint = fifo.create_checkpoint()` で区間の起点を記録し、`fifo.summarize_since(checkpoint)` でその区間の欠損数をシリアル番号の範囲で数え直せます。
+
 ### 歩行解析（INSOLE）
 
 ```python
@@ -165,6 +182,15 @@ if await gait.start():
     gait.save_csv('gait.csv')
 ```
 
+STEP_ANALYSIS の送り方は INSOLE の FW によって違います。どちらのパケットも自動で見分けてデコードし、同じ `GaitRow` で `gait` イベントに渡します。
+
+| FW | 送り方 |
+|---|---|
+| 20260924 より前 | 1 歩ぶんを 3 種類のサブパケット（ヘッダ 51、20 バイト）に分けて送る。motion（`motion` イベント）も常に届く |
+| 20260924 以降 | Step を検出したときに 1 歩ぶんを 1 つのパケット（ヘッダ 59、51 バイト）で送る。motion は無く、静止中は通知が来ない。歩行タイプ `other` が届くことがある |
+
+`gait.sends_only_on_steps` が `True`（INSOLE かつ FW 20260924 以降）のときは、静止中に通知が来なくても故障ではありません。FW 情報は `start()` で読みます（まだ読んでいなければ）。
+
 ### 時刻合わせ
 
 ```python
@@ -178,10 +204,18 @@ print((await device.read_date_time()).date)     # デバイスの時刻
 ### 圧力の換算（INSOLE）
 
 ```python
-calibrations = await device.read_pressure_calibrations()  # 非対応 FW なら None
+calibrations = await device.read_pressure_calibrations()  # 非対応 FW・1ch も応答が無いときは None
 device.on('converted_pressure', lambda pressure: print(pressure.values))  # [N]
 await device.start_sensor_values_notification()
 ```
+
+- FW 20260428 以降は、個体ごとの校正係数（6ch）を読めます。
+- 係数が無い ch は、JS SDK v0.4.0 と同じ既定式で換算します。ADC 生値 x に対して `2.77942·exp(0.00235·x) + 4.14411` で、x が 240 以下なら 0 です。
+- 係数での換算結果が NaN・無限大になったときも既定式を使います。
+- FIFO の CSV も同じ換算です。
+- `read_pressure_calibrations()` は INSOLE 以外で呼んだとき以外は例外を出しません。同時に呼ぶと 1 回の読み取りを共有します。
+
+`compute_cop(values, layout)` で圧力中心を、`validate_pressure(values)` で欠け・負・飽和を調べられます（JS SDK の `computeCoP` / `validatePress` と同じ判定）。
 
 ### 圧力センサーの配置（INSOLE）
 
@@ -197,7 +231,7 @@ await device.start_sensor_values_notification()
 | 6 | 踵 `heel` | 踵 `heel` |
 
 版は FW 名から判定します。ルールは JS SDK と同じです。
-- `INSL-1-0001` の FW は INSL1.1 です。
+- `INSL-1-0001` 以降（major 1・minor 1 以上）の FW は INSL1.1 です。
 - 例外として、`O-L4R5-35xx-BC-INSL-1-0000-20260622-01` も INSL1.1 です。
 - それ以外の FW と、FW が読めない古い個体は INSL1.0 です。
 
@@ -211,7 +245,8 @@ layout = device.sensor_layout                # 足ローカル座標（右足基
 ```
 
 FW を介さずに使う場合は、`insole_hardware_revision(firmware)`、`sensor_layout_for(revision)`、`pressure_sensor_labels_for(revision)` を呼びます。定数 `SENSOR_LAYOUT_INSL1_0` / `SENSOR_LAYOUT_INSL1_1` を直接使うこともできます。
-- `SENSOR_LAYOUT` の既定は INSL1.1 です。
+- `SENSOR_LAYOUT` の既定は INSL1.0 です（FW 不明のときの判定と同じ）。
+- インソール画像上のマーカー座標は `sensor_layout_image_for(revision)` です（左足の写真基準で x=1 が内側）。
 - 座標は、x が内外方向（+ が ch1 側）、y が前後方向（+ がつま先、足長の中央が 0）で、足長を約 1 とする無次元の値です。
 
 ### スキャン
@@ -219,7 +254,15 @@ FW を介さずに使う場合は、`insole_hardware_revision(firmware)`、`sens
 ```python
 for result in await OrpheCoreInsole().scan():   # all_devices=True で ORPHE 以外も
     print(result.name, result.address, result.rssi, result.kind)
+    if result.advertisement:                    # INSOLE はアドバタイズにバッテリー・取付位置・FW 版を載せている
+        print(result.advertisement.battery, result.advertisement.version)
 ```
+
+接続したときのアドバタイズは `device.advertisement` に入ります。
+
+### クォータニオン
+
+`quat_to_euler(quat)` で Euler 角（roll / pitch / yaw [rad]）に、`normalize_quaternion_core_style()` / `normalize_quaternion_insole_style()` で正規化できます。式と演算の順序は JS SDK と同じです。
 
 ## サンプル
 

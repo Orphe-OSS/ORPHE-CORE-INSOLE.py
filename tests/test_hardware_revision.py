@@ -15,9 +15,10 @@ from orphe_core_insole import (
     mirror_for_side,
     pressure_sensor_labels_for,
     sensor_layout_for,
+    sensor_layout_image_for,
 )
 from orphe_core_insole.firmware import decode_firmware_info, encode_firmware_name
-from orphe_core_insole.pressure import SENSOR_LAYOUT_IMAGE_INSL1_0
+from orphe_core_insole.pressure import SENSOR_LAYOUT_IMAGE_INSL1_0, SENSOR_LAYOUT_IMAGE_INSL1_1
 from orphe_core_insole.uuids import CHARACTERISTIC_FIRMWARE_NAME_UUID
 
 
@@ -38,8 +39,12 @@ class TestInsoleHardwareRevision(unittest.TestCase):
         self.assertEqual(revision_of('O-L4R5-35xx-BC-INSL-1-0000-20260623-01'), 'INSL1.0')
         self.assertEqual(revision_of('O-L4R5-35xx-BC-INSL-1-0000-20260622-02'), 'INSL1.0')
 
-    def test_later_versions_are_insl1_0_until_decided(self):
-        self.assertEqual(revision_of('O-L4R5-35xx-BC-INSL-1-0002-20261201-01'), 'INSL1.0')
+    def test_later_minor_versions_are_insl1_1(self):
+        # JS SDK と同じく major 1・minor 1 以上は INSL1.1
+        self.assertEqual(revision_of('O-L4R5-35xx-BC-INSL-1-0002-20261201-01'), 'INSL1.1')
+        self.assertEqual(revision_of('O-L4R5-35xx-BC-INSL-1-0010-20261201-01'), 'INSL1.1')
+
+    def test_other_major_versions_are_insl1_0(self):
         self.assertEqual(revision_of('O-L4R5-35xx-BC-INSL-2-0001-20261201-01'), 'INSL1.0')
 
     def test_non_insole_build_and_unknown_are_insl1_0(self):
@@ -72,17 +77,24 @@ class TestSensorLayout(unittest.TestCase):
         self.assertAlmostEqual(SENSOR_LAYOUT_INSL1_0[0].x, (0.7596 - 0.5) * 0.58, places=12)
         self.assertAlmostEqual(SENSOR_LAYOUT_INSL1_0[0].y, (0.5 - 0.1680) * 0.9, places=12)
 
-    def test_insl1_1_is_mm_normalized_by_240mm(self):
-        mm = [(16, 209), (17, 168), (-21, 197), (-34, 155), (-27, 98), (-3, 39)]
-        for point, (x, y) in zip(SENSOR_LAYOUT_INSL1_1, mm):
-            self.assertAlmostEqual(point.x, x / 240, places=12)
-            self.assertAlmostEqual(point.y, (y - 120) / 240, places=12)
+    def test_insl1_1_matches_js_golden_values(self):
+        # JS SDK（insole-utils の SENSOR_LAYOUT_IMAGE_INSL1_1）と同じ画像座標。ch4・ch5 だけ INSL1.0 と違う
+        self.assertEqual([(p.x, p.y) for p in SENSOR_LAYOUT_IMAGE_INSL1_1],
+                         [(0.7596, 0.1680), (0.7513, 0.3320), (0.4024, 0.2210),
+                          (0.2757, 0.3816), (0.3347, 0.5985), (0.5552, 0.8206)])
+        for point, image in zip(SENSOR_LAYOUT_INSL1_1, SENSOR_LAYOUT_IMAGE_INSL1_1):
+            self.assertAlmostEqual(point.x, (image.x - 0.5) * 0.58, places=12)
+            self.assertAlmostEqual(point.y, (0.5 - image.y) * 0.9, places=12)
         self.assertEqual([p.label for p in SENSOR_LAYOUT_INSL1_1], ['P0', 'P1', 'P2', 'P3', 'P4', 'P5'])
+        changed = [i for i, (a, b) in enumerate(zip(SENSOR_LAYOUT_INSL1_0, SENSOR_LAYOUT_INSL1_1)) if a != b]
+        self.assertEqual(changed, [3, 4])
 
-    def test_default_layout_is_insl1_1(self):
-        self.assertIs(SENSOR_LAYOUT, SENSOR_LAYOUT_INSL1_1)
+    def test_default_layout_is_insl1_0(self):
+        self.assertIs(SENSOR_LAYOUT, SENSOR_LAYOUT_INSL1_0)
         self.assertIs(sensor_layout_for('INSL1.0'), SENSOR_LAYOUT_INSL1_0)
         self.assertIs(sensor_layout_for('INSL1.1'), SENSOR_LAYOUT_INSL1_1)
+        self.assertIs(sensor_layout_image_for('INSL1.0'), SENSOR_LAYOUT_IMAGE_INSL1_0)
+        self.assertIs(sensor_layout_image_for('INSL1.1'), SENSOR_LAYOUT_IMAGE_INSL1_1)
 
     def test_labels_differ_only_at_ch4_and_ch5(self):
         self.assertEqual([label.key for label in pressure_sensor_labels_for('INSL1.0')],
