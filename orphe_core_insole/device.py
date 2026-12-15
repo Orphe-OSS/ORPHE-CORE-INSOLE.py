@@ -78,6 +78,8 @@ EVENTS = SENSOR_EVENTS + ('sensor_values',) + STEP_ANALYSIS_EVENTS + ('lost_data
 
 # スキャン時間[s]（bleak の既定値と同じ）
 DEFAULT_SCAN_TIMEOUT_SEC = 5.0
+# connect() で BLE の接続が途中で切れたときに接続し直す回数
+DEFAULT_CONNECT_RETRIES = 2
 # 切断を監視する間隔[s]
 MONITOR_INTERVAL_SEC = 1.0
 
@@ -113,6 +115,16 @@ ClientFactory = Callable[[Any], BleClient]
 async def _bleak_discover(timeout: float) -> dict[str, tuple[Any, Any]]:
     from bleak import BleakScanner
     return await BleakScanner.discover(timeout=timeout, return_adv=True)
+
+
+def _connection_errors() -> tuple[type[BaseException], ...]:
+    """接続し直せば通ることがある BLE の失敗（サービス探索中の切断・タイムアウト）"""
+    errors: tuple[type[BaseException], ...] = (asyncio.TimeoutError, TimeoutError)
+    try:
+        from bleak.exc import BleakError
+    except ImportError:  # pragma: no cover (bleak は必須の依存)
+        return errors
+    return errors + (BleakError,)
 
 
 def _bleak_client(device: Any) -> BleClient:
@@ -172,6 +184,10 @@ class OrpheCoreInsole:
         time_sync_samples: connect() でデバイスの時計を合わせるときに往復時間を測る回数。0 なら合わせない
     """
 
+    # start_sensor_values_notification() でシリアル番号の比較をやり直す（最初のパケットを欠損とみなさない）。
+    # compat の Orphe は公開版どおり 0 から比べるので False にする
+    RESET_SERIAL_NUMBER_ON_START = True
+
     def __init__(
         self,
         profile: DeviceProfile | AutoProfile | None = None,
@@ -192,7 +208,8 @@ class OrpheCoreInsole:
         # 接続したときの INSOLE のアドバタイズ（バッテリー・取付位置・FW 版）。CORE・無ければ None
         self.advertisement: InsoleAdvertisement | None = None
         self.device_information: Any = None
-        self.serial_number_prev = 0
+        # 直前のシリアル番号。通知を始めてから最初のパケットまでは比べる相手がいないので None
+        self.serial_number_prev: int | None = None if self.RESET_SERIAL_NUMBER_ON_START else 0
         self.step_count = StepCount()
         self._listeners: dict[str, list[Callable[..., Any]]] = {event: [] for event in EVENTS}
         self._discover = discover or _bleak_discover
@@ -300,7 +317,8 @@ class OrpheCoreInsole:
         return requested == 'auto' or requested == kind
 
     async def connect(self, address: str | None = None,
-                      timeout: float = DEFAULT_SCAN_TIMEOUT_SEC) -> bool:
+                      timeout: float = DEFAULT_SCAN_TIMEOUT_SEC,
+                      retries: int = DEFAULT_CONNECT_RETRIES) -> bool:
         """
         スキャンしてデバイスに接続する
 
@@ -308,8 +326,9 @@ class OrpheCoreInsole:
             address: 接続するデバイスのアドレス。省略するとプロファイルに合う最初に見つかったデバイスに接続する
                 （CORE は CR-* か ORPHE の service UUID をアドバタイズするデバイス、INSOLE は INS*）
             timeout: スキャン時間[s]
+            retries: 接続の途中で切れたとき（サービス探索中の切断・タイムアウト）に接続し直す回数
         Returns:
-            接続できたら True
+            接続できたら True。見つからない・接続し直しても切れるときは False
         """
         self._log(f"Scanning for {self._requested_profile.label} BLE device...[address specified: {address}]")
         target = None
@@ -338,21 +357,41 @@ class OrpheCoreInsole:
                               if self.profile.kind == 'insole' else None)
         self._connection_generation += 1
         self.pressure_calibrations = None
-        self.client = self._client_factory(target)
-        await self.client.connect()
-        if not self.client.is_connected:
-            self._log("Failed to connect to the device")
-            return False
+        errors = _connection_errors()
+        for attempt in range(retries + 1):
+            self.client = self._client_factory(target)
+            try:
+                if await self._connect_client(self.client):
+                    self._monitor_task = asyncio.create_task(self.monitor_connection(self.client))
+                    return True
+                self._log("Failed to connect to the device")
+            except errors as error:
+                self._log(f"Connection lost while connecting ({type(error).__name__}: {error})")
+            await self._disconnect_quietly(self.client)
+            if attempt < retries:
+                self._log(f"Retrying to connect... ({attempt + 1}/{retries})")
+        return False
 
+    async def _connect_client(self, client: BleClient) -> bool:
+        """接続して時刻を合わせる。接続できなければ False。時刻合わせで失敗したら切断して例外を投げ直す"""
+        await client.connect()
+        if not client.is_connected:
+            return False
         self._log(f"Connected to the device ({self.profile.label})")
         if self.time_sync_samples > 0:
             try:
                 self.time_sync = await self.sync_device_time(self.time_sync_samples)
             except BaseException:
-                await self.client.disconnect()
+                await self._disconnect_quietly(client)
                 raise
-        self._monitor_task = asyncio.create_task(self.monitor_connection(self.client))
         return True
+
+    @staticmethod
+    async def _disconnect_quietly(client: BleClient) -> None:
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001 (すでに切れているときの失敗は無視する)
+            pass
 
     async def monitor_connection(self, client: BleClient) -> None:
         """接続状態を定期的に確認し、切れたら disconnect イベントを出す"""
@@ -594,6 +633,8 @@ class OrpheCoreInsole:
     async def start_sensor_values_notification(self) -> None:
         """センサー値の通知を開始する。換算にレンジが要るので先に device information を読む"""
         await self.read_device_information()
+        if self.RESET_SERIAL_NUMBER_ON_START:
+            self.serial_number_prev = None
         await self._require_client().start_notify(
             CHARACTERISTIC_SENSOR_VALUES_UUID, self.sensor_values_notification_handler)
         self.sensor_values_notifying = True
@@ -677,9 +718,11 @@ class OrpheCoreInsole:
         self._emit('sensor_values', packet)
 
         if packet.header in self.profile.lost_data_headers and packet.serial_number is not None:
-            # serial は u16 なので、65535 → 0 の周回をまたいでも差を 65536 を法として測る
-            if (packet.serial_number - self.serial_number_prev) % 65536 > 1:
-                self._emit('lost_data', self.serial_number_prev, packet.serial_number)
+            # serial は u16 なので、65535 → 0 の周回をまたいでも差を 65536 を法として測る。
+            # 通知を始めて最初のパケットは比べる相手がいないので欠損とみなさない
+            prev = self.serial_number_prev
+            if prev is not None and (packet.serial_number - prev) % 65536 > 1:
+                self._emit('lost_data', prev, packet.serial_number)
             self.serial_number_prev = packet.serial_number
 
     # ── 圧力の校正係数（INSOLE） ─────────────────────────────

@@ -104,6 +104,8 @@ await device.disconnect()
 
 `on()` の戻り値を呼ぶか `off(event, callback)` で購読をやめます。
 
+`connect()` は、接続の途中で切れたとき（サービス探索中の切断・タイムアウト）に `retries` 回（既定 2）まで接続し直します。それでも切れるときは例外を出さずに False を返します。
+
 ### イベント
 
 | イベント | 引数 | デバイス |
@@ -115,7 +117,7 @@ await device.disconnect()
 | `converted_pressure` | `PressureData`（6ch の圧力 [N]。下の「圧力の換算」参照） | INSOLE |
 | `gait` / `stride` / `pronation` / `quat_distance` | 歩行解析（`start_step_analysis_notification()`。INSOLE は下の `InsoleGait` がおすすめ。INSOLE の FW 20260924 以降のまとめた形式はこのイベントでは出ず、`InsoleGait` で受け取る） | 両方 |
 | `sensor_values` | `SensorValuesPacket`（1 パケットぶんのサンプル。個別のイベントのあとに届く） | 両方 |
-| `lost_data` | 直前と今回のシリアル番号 | 両方 |
+| `lost_data` | 直前と今回のシリアル番号（`start_sensor_values_notification()` のあとの最初のパケットでは出ない。`compat` の `Orphe` は公開版どおり 0 から比べる） | 両方 |
 | `disconnect` | なし | 両方 |
 
 1 パケットに入っている複数サンプルは、サンプルごとに `acc` → `converted_acc` → `gyro` → `converted_gyro` → `pressure` → `quat` の順で届きます。

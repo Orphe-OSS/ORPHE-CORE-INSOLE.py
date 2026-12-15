@@ -74,6 +74,54 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clients, [])
         self.assertFalse(device.is_connected())
 
+    async def test_connect_retries_when_connection_is_lost(self):
+        # 実機では接続直後のサービス探索中に切れることがある。接続し直して通れば True
+        from bleak.exc import BleakError
+
+        failures = [BleakError("disconnected")]
+
+        class FlakyClient(FakeClient):
+            async def connect(self) -> bool:
+                if failures:
+                    raise failures.pop()
+                return await super().connect()
+
+        clients = []
+
+        def factory(ble_device):
+            client = FlakyClient(ble_device, CORE_DEVICE_INFORMATION)
+            clients.append(client)
+            return client
+
+        device = OrpheCoreInsole(core_profile(), verbose=False, discover=fake_discover(*DEVICES),
+                                 client_factory=factory)
+        self.assertTrue(await device.connect())
+        self.assertEqual(len(clients), 2)
+        self.assertIs(device.client, clients[1])
+        self.assertTrue(device.is_connected())
+        await device.disconnect()
+
+    async def test_connect_returns_false_when_retries_run_out(self):
+        from bleak.exc import BleakError
+
+        class LostClient(FakeClient):
+            async def connect(self) -> bool:
+                self.is_connected = True
+                raise BleakError("disconnected")
+
+        clients = []
+
+        def factory(ble_device):
+            client = LostClient(ble_device, CORE_DEVICE_INFORMATION)
+            clients.append(client)
+            return client
+
+        device = OrpheCoreInsole(core_profile(), verbose=False, discover=fake_discover(*DEVICES),
+                                 client_factory=factory)
+        self.assertFalse(await device.connect(retries=1))
+        self.assertEqual(len(clients), 2)
+        self.assertFalse(any(client.is_connected for client in clients))
+
     async def test_scan(self):
         device, _ = make_device()
         results = await device.scan()
@@ -207,15 +255,30 @@ class TestSensorValues(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(recorder.of('quat')), 1 + 4 + 4)
         self.assertEqual(recorder.of('lost_data'), [(1, 3)])
 
-    async def test_first_packet_reports_gap_from_zero(self):
-        # 公開版と同じく、直前のシリアル番号の初期値は 0
+    async def test_first_packet_is_not_lost_data(self):
+        # 通知を始めて最初のパケットは比べる相手がいないので、シリアル番号が 0 でなくても欠損にしない
         device, _ = await connected()
         recorder = Recorder()
         recorder.listen(device, 'lost_data')
         await device.start_sensor_values_notification()
-        packet = build_packet_56(quat=(0, 0, 0, 0), gyro=(0, 0, 0), acc=(0, 0, 0), press=(0,) * 6, serial=10)
-        device.handle_sensor_values(packet)
-        self.assertEqual(recorder.of('lost_data'), [(0, 10)])
+        for serial in (10, 11, 13):
+            device.handle_sensor_values(
+                build_packet_56(quat=(0, 0, 0, 0), gyro=(0, 0, 0), acc=(0, 0, 0), press=(0,) * 6, serial=serial))
+        self.assertEqual(recorder.of('lost_data'), [(11, 13)])
+
+    async def test_restarting_notification_does_not_report_lost_data(self):
+        # 止めている間に進んだシリアル番号は欠損ではない
+        device, _ = await connected()
+        recorder = Recorder()
+        recorder.listen(device, 'lost_data')
+        await device.start_sensor_values_notification()
+        device.handle_sensor_values(
+            build_packet_56(quat=(0, 0, 0, 0), gyro=(0, 0, 0), acc=(0, 0, 0), press=(0,) * 6, serial=10))
+        await device.stop_sensor_values_notification()
+        await device.start_sensor_values_notification()
+        device.handle_sensor_values(
+            build_packet_56(quat=(0, 0, 0, 0), gyro=(0, 0, 0), acc=(0, 0, 0), press=(0,) * 6, serial=500))
+        self.assertEqual(recorder.of('lost_data'), [])
 
     async def test_lost_data_across_serial_wraparound(self):
         device, _ = await connected()
@@ -225,7 +288,7 @@ class TestSensorValues(unittest.IsolatedAsyncioTestCase):
         for serial in (65534, 65535, 0, 2):
             device.handle_sensor_values(
                 build_packet_56(quat=(0, 0, 0, 0), gyro=(0, 0, 0), acc=(0, 0, 0), press=(0,) * 6, serial=serial))
-        self.assertEqual(recorder.of('lost_data'), [(0, 65534), (0, 2)])
+        self.assertEqual(recorder.of('lost_data'), [(0, 2)])
 
         device.handle_sensor_values(
             build_packet_56(quat=(0, 0, 0, 0), gyro=(0, 0, 0), acc=(0, 0, 0), press=(0,) * 6, serial=65535))
