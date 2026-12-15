@@ -102,6 +102,9 @@ class StepAnalysisData:
 class LegacyOrphe(OrpheCoreInsole):
     """公開版の Orphe クラスと同じメソッドを持つ OrpheCoreInsole"""
 
+    # 公開版はシリアル番号を 0 から比べ、通知を始め直しても比べ直さない
+    RESET_SERIAL_NUMBER_ON_START = False
+
     def __init__(self, profile: DeviceProfile, **kwargs: Any) -> None:
         super().__init__(profile, **kwargs)
         # 公開版は owner の属性を見てコールバックを呼ぶので、各イベントを属性へ中継する

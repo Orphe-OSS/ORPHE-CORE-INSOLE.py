@@ -104,6 +104,8 @@ await device.disconnect()
 
 `on()` の戻り値を呼ぶか `off(event, callback)` で購読をやめます。
 
+`connect()` は、接続の途中で切れたとき（サービス探索中の切断・タイムアウト）に `retries` 回（既定 2）まで接続し直します。それでも切れるときは例外を出さずに False を返します。
+
 ### イベント
 
 | イベント | 引数 | デバイス |
@@ -115,7 +117,7 @@ await device.disconnect()
 | `converted_pressure` | `PressureData`（6ch の圧力 [N]。下の「圧力の換算」参照） | INSOLE |
 | `gait` / `stride` / `pronation` / `quat_distance` | 歩行解析（`start_step_analysis_notification()`。INSOLE は下の `InsoleGait` がおすすめ。INSOLE の FW 20260924 以降のまとめた形式はこのイベントでは出ず、`InsoleGait` で受け取る） | 両方 |
 | `sensor_values` | `SensorValuesPacket`（1 パケットぶんのサンプル。個別のイベントのあとに届く） | 両方 |
-| `lost_data` | 直前と今回のシリアル番号 | 両方 |
+| `lost_data` | 直前と今回のシリアル番号（`start_sensor_values_notification()` のあとの最初のパケットでは出ない。`compat` の `Orphe` は公開版どおり 0 から比べる） | 両方 |
 | `disconnect` | なし | 両方 |
 
 1 パケットに入っている複数サンプルは、サンプルごとに `acc` → `converted_acc` → `gyro` → `converted_gyro` → `pressure` → `quat` の順で届きます。
@@ -135,6 +137,8 @@ await device.disconnect()
 | `read_pressure_calibrations()` | - | ○ |
 
 範囲外の値は `ValueError`、接続中のデバイスで使えないメソッドは `UnsupportedOperationError` になります。
+
+書き込み直後の device information は、書いたコマンドをそのまま返すことがあります（CORE FW 20250508 で確認）。`read_device_information()` はエコーでなくなるまで最大約 1 秒読み直し、それでも変わらなければ `DeviceInformationEchoError` を出します。エコーを設定とみなして書き戻すと、レンジや LED の明るさが壊れるためです。
 
 CORE でレンジ・LED の明るさを書くときは、JS SDK と同じく取付位置に 0xFF（FW 側の値を変えない）を送ります。`compat` の `Orphe` は ORPHE-CORE.py と同じく、読み直した取付位置をそのまま書きます。
 
