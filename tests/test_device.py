@@ -2,12 +2,14 @@
 
 import asyncio
 import unittest
+import unittest.mock
 
 from helpers import (
     CORE_DEVICE_INFORMATION,
     INSOLE_DEVICE_INFORMATION,
     FakeClient,
     Recorder,
+    SimulatedClient,
     build_packet_40,
     build_packet_50,
     build_packet_55,
@@ -16,7 +18,14 @@ from helpers import (
     fake_discover,
 )
 
-from orphe_core_insole import OrpheCoreInsole, UnsupportedOperationError, core_profile, insole_profile
+from orphe_core_insole import (
+    DeviceInformationEchoError,
+    OrpheCoreInsole,
+    UnsupportedOperationError,
+    core_profile,
+    insole_profile,
+)
+from orphe_core_insole import device as device_module
 from orphe_core_insole.uuids import (
     CHARACTERISTIC_DEVICE_INFORMATION_UUID,
     CHARACTERISTIC_SENSOR_VALUES_UUID,
@@ -222,6 +231,52 @@ class TestCommands(unittest.IsolatedAsyncioTestCase):
             await device.print_device_information()
         self.assertEqual(out.getvalue().splitlines(),
                          ["Version: 5", "Battery: 70", "Mount Position: 1", "ACC Range: 3", "GYRO Range: 3"])
+
+
+class TestDeviceInformationEcho(unittest.IsolatedAsyncioTestCase):
+    """書き込み直後に、書いたコマンドがそのまま読める FW（CORE 20250508 で確認）"""
+
+    async def connect_core(self, **options):
+        clients = []
+
+        def factory(ble_device):
+            client = SimulatedClient(ble_device, 'core', **options)
+            clients.append(client)
+            return client
+
+        device = OrpheCoreInsole(core_profile(), verbose=False, discover=fake_discover(("CR-3", "CC")),
+                                 client_factory=factory, time_sync_samples=0)
+        self.assertTrue(await device.connect())
+        device.profile.write_wait_sec = 0
+        return device, clients[0]
+
+    def setUp(self):
+        patcher = unittest.mock.patch.object(device_module, 'ECHO_READ_INTERVAL_SEC', 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_settings_are_not_corrupted_by_echo(self):
+        # エコーを設定とみなして書き戻すと、LED の明るさやログの値が壊れる
+        device, client = await self.connect_core(echo_reads=2)
+        await device.set_acc_range(16)
+        await device.set_gyro_range(250)
+        di = await device.read_device_information()
+        self.assertEqual((di.lr, di.led, di.log_high, di.log_low), (1, 200, 3, 4))
+        self.assertEqual((di.range.acc, di.range.gyro), (3, 0))
+        self.assertEqual(client.state[:10], bytes([80, 1, 0, 1, 200, 0, 3, 4, 3, 0]))
+
+    async def test_raises_when_echo_does_not_stop(self):
+        device, _ = await self.connect_core(echo_reads=1000)
+        await device.set_acc_range(16)
+        with self.assertRaises(DeviceInformationEchoError):
+            await device.read_device_information()
+
+    async def test_short_commands_are_not_treated_as_echo(self):
+        device, client = await self.connect_core(echo_reads=1)
+        await device.reset_attitude()  # 1 バイトのコマンド
+        reads = client.device_information_reads
+        await device.read_device_information()
+        self.assertEqual(client.device_information_reads, reads + 1)
 
 
 class TestSensorValues(unittest.IsolatedAsyncioTestCase):

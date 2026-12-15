@@ -138,6 +138,8 @@ await device.disconnect()
 
 範囲外の値は `ValueError`、接続中のデバイスで使えないメソッドは `UnsupportedOperationError` になります。
 
+書き込み直後の device information は、書いたコマンドをそのまま返すことがあります（CORE FW 20250508 で確認）。`read_device_information()` はエコーでなくなるまで最大約 1 秒読み直し、それでも変わらなければ `DeviceInformationEchoError` を出します。エコーを設定とみなして書き戻すと、レンジや LED の明るさが壊れるためです。
+
 CORE でレンジ・LED の明るさを書くときは、JS SDK と同じく取付位置に 0xFF（FW 側の値を変えない）を送ります。`compat` の `Orphe` は ORPHE-CORE.py と同じく、読み直した取付位置をそのまま書きます。
 
 `device.available_modes` は、`read_firmware_info()` で読んだ FW で使える取得モード（`STREAMING_4` / `STEP_ANALYSIS` / `FIFO` など）を返します。FW を読んでいなければ絞りません。

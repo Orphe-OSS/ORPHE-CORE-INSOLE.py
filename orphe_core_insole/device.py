@@ -82,10 +82,20 @@ DEFAULT_SCAN_TIMEOUT_SEC = 5.0
 DEFAULT_CONNECT_RETRIES = 2
 # 切断を監視する間隔[s]
 MONITOR_INTERVAL_SEC = 1.0
+# 書き込み直後の DEVICE_INFORMATION は、書いたコマンドをそのまま返すことがある（CORE FW 20250508 で確認）。
+# そのときに読み直す回数と間隔[s]
+ECHO_READ_RETRIES = 10
+ECHO_READ_INTERVAL_SEC = 0.1
+# これより短いコマンドは偶然 device information の先頭と一致しうるので、エコーとみなさない
+MIN_ECHO_COMMAND_LENGTH = 3
 
 
 class UnsupportedOperationError(RuntimeError):
     """接続中のデバイスでは使えない操作（INSOLE に LED を設定するなど）"""
+
+
+class DeviceInformationEchoError(RuntimeError):
+    """読み直しても、device information が直前に書いたコマンドをそのまま返す"""
 
 
 class BleClient(Protocol):
@@ -210,6 +220,8 @@ class OrpheCoreInsole:
         self.device_information: Any = None
         # 直前のシリアル番号。通知を始めてから最初のパケットまでは比べる相手がいないので None
         self.serial_number_prev: int | None = None if self.RESET_SERIAL_NUMBER_ON_START else 0
+        # 直前に DEVICE_INFORMATION へ書いたコマンド（読んだ値がそのエコーかを見分ける）
+        self._last_command: bytes | None = None
         self.step_count = StepCount()
         self._listeners: dict[str, list[Callable[..., Any]]] = {event: [] for event in EVENTS}
         self._discover = discover or _bleak_discover
@@ -357,6 +369,7 @@ class OrpheCoreInsole:
                               if self.profile.kind == 'insole' else None)
         self._connection_generation += 1
         self.pressure_calibrations = None
+        self._last_command = None
         errors = _connection_errors()
         for attempt in range(retries + 1):
             self.client = self._client_factory(target)
@@ -431,12 +444,34 @@ class OrpheCoreInsole:
         """
         device information を読む。読んだ値は self.device_information にも保存する
 
+        書き込み直後は、デバイスが書いたコマンドをそのまま返すことがある。その値を設定とみなして
+        書き戻すと設定が壊れるので、エコーでなくなるまで読み直す。
+
         Returns:
             CoreDeviceInformation / InsoleDeviceInformation
+        Raises:
+            DeviceInformationEchoError: 読み直しても書いたコマンドしか返らないとき
         """
-        data = await self._require_client().read_gatt_char(CHARACTERISTIC_DEVICE_INFORMATION_UUID)
+        client = self._require_client()
+        data = await client.read_gatt_char(CHARACTERISTIC_DEVICE_INFORMATION_UUID)
+        for _ in range(ECHO_READ_RETRIES):
+            if not self._is_command_echo(data):
+                break
+            await asyncio.sleep(ECHO_READ_INTERVAL_SEC)
+            data = await client.read_gatt_char(CHARACTERISTIC_DEVICE_INFORMATION_UUID)
+        else:
+            if self._is_command_echo(data):
+                raise DeviceInformationEchoError(
+                    "Device information still returns the last written command. Try again later.")
+        self._last_command = None
         self.device_information = self._resolved_profile().parse_device_information(data)
         return self.device_information
+
+    def _is_command_echo(self, data: bytes | bytearray) -> bool:
+        """読んだ device information が、直前に書いたコマンドのエコーか"""
+        command = self._last_command
+        return (command is not None and len(command) >= MIN_ECHO_COMMAND_LENGTH
+                and bytes(data[:len(command)]) == command)
 
     async def print_device_information(self) -> None:
         """device information を読んで標準出力に表示する（デバッグ用）"""
@@ -466,6 +501,7 @@ class OrpheCoreInsole:
     async def write_command(self, data: bytes | bytearray) -> None:
         """DEVICE_INFORMATION にコマンドを書き込む（待ちなし。FIFO のコマンドに使う）"""
         await self._require_client().write_gatt_char(CHARACTERISTIC_DEVICE_INFORMATION_UUID, data)
+        self._last_command = bytes(data)
 
     def max_write_size(self) -> int | None:
         """
