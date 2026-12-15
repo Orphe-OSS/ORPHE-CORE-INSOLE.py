@@ -218,12 +218,18 @@ class SimulatedClient(FakeClient):
     def __init__(self, device: Any, kind: str, apply_writes: bool = True, serial_start: int = 0,
                  release_date: int | None = None,
                  calibrations: list[tuple[int, tuple[float, ...]] | None] | None = None,
-                 steps: int = 0) -> None:
+                 steps: int = 0, state_overrides: dict[int, int] | None = None,
+                 stale_reads: int = 0) -> None:
         base = CORE_DEVICE_INFORMATION if kind == 'core' else INSOLE_DEVICE_INFORMATION
         super().__init__(device, base)
         self.kind = kind
         self.apply_writes = apply_writes
         self.state = bytearray(base)
+        for index, value in (state_overrides or {}).items():
+            self.state[index] = value
+        # device information を書いたあと、この回数だけ書く前の値を返す（実機は反映が遅れることがある）
+        self.stale_reads = stale_reads
+        self._stale: tuple[bytearray, int] | None = None
         self.mode = 4
         # 最後に書かれた読み取りモード（2 = FIFO。FIFO 中はリアルタイムのパケットを送らない）
         self.read_mode: int | None = None
@@ -244,6 +250,10 @@ class SimulatedClient(FakeClient):
             return bytearray(firmware_name(self.release_date))
         if uuid == CHARACTERISTIC_DATE_TIME_UUID:
             return bytearray(self.date_time)
+        if self._stale is not None:
+            stale, remaining = self._stale
+            self._stale = (stale, remaining - 1) if remaining > 1 else None
+            return bytearray(stale)
         return bytearray(self.state)
 
     async def write_gatt_char(self, uuid: str, data: bytes | bytearray) -> None:
@@ -257,6 +267,8 @@ class SimulatedClient(FakeClient):
             if data[1] != 2:
                 self.mode = data[1]
         elif data[0] == 0x01 and self.kind == 'core':
+            if self.stale_reads:
+                self._stale = (bytearray(self.state), self.stale_reads)
             if data[1] != 0xFF:  # 0xFF は取付位置を変えない
                 self.state[1] = data[1]
             self.state[4], self.state[8], self.state[9] = data[2], data[7], data[8]
