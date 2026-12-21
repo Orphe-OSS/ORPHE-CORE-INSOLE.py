@@ -8,6 +8,7 @@ from orphe_core_insole import OrpheCoreInsole, core_profile, detect_device_kind,
 from orphe_core_insole.advertisement import (
     InsoleAdvertisement,
     advertises_orphe_service,
+    advertises_other_device,
     decode_insole_advertisement,
 )
 from orphe_core_insole.uuids import SERVICE_ORPHE_INFORMATION_UUID
@@ -45,12 +46,35 @@ class TestDecode(unittest.TestCase):
         self.assertEqual(detect_device_kind(None), 'core')
 
 
+# 名前が INS で始まる ORPHE 以外のデバイス（実機で見つかった INS2 のアドバタイズ）
+OTHER_SERVICE_UUID = '12340001-0000-1000-8000-00805f9b34fb'
+OTHER_INS = ("INS2", "EE", {0x0000: bytes.fromhex('01070000020300771000040000')}, [OTHER_SERVICE_UUID])
+
 DEVICES = (
     ("INS-L", "AA", insole_manufacturer_data(battery=2)),
     ("ORPHE", "BB", None, [SERVICE_ORPHE_INFORMATION_UUID]),  # 名前が CR- でない CORE
     ("Keyboard", "CC"),
     ("MY-INSOLE", "DD"),
 )
+
+
+class TestOtherDevice(unittest.TestCase):
+
+    def test_other_service_without_insole_data(self):
+        self.assertTrue(advertises_other_device(OTHER_INS[2], OTHER_INS[3]))
+        self.assertTrue(advertises_other_device(None, [OTHER_SERVICE_UUID]))
+        # macOS では service UUID が載らないスキャンがある。INSOLE と読めない manufacturer data だけでも別のデバイス
+        self.assertTrue(advertises_other_device(OTHER_INS[2], []))
+        self.assertTrue(advertises_other_device({0x004C: bytes(18)}, None))
+
+    def test_cannot_tell_or_orphe(self):
+        # どちらも無い（アドバタイズが読めない）なら判断しない
+        self.assertFalse(advertises_other_device(None, None))
+        self.assertFalse(advertises_other_device({}, []))
+        self.assertFalse(advertises_other_device(insole_manufacturer_data(), None))
+        # INSOLE の manufacturer data か ORPHE の service UUID があれば ORPHE
+        self.assertFalse(advertises_other_device(insole_manufacturer_data(), [OTHER_SERVICE_UUID]))
+        self.assertFalse(advertises_other_device(None, [OTHER_SERVICE_UUID, SERVICE_ORPHE_INFORMATION_UUID]))
 
 
 class TestScan(unittest.IsolatedAsyncioTestCase):
@@ -69,6 +93,27 @@ class TestScan(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.address for r in await core.scan()], ["BB"])
         insole = OrpheCoreInsole(insole_profile(), verbose=False, discover=fake_discover(*DEVICES))
         self.assertEqual([r.address for r in await insole.scan()], ["AA"])
+
+    async def test_other_device_named_ins_is_skipped(self):
+        devices = (OTHER_INS, ("INS2", "E2", OTHER_INS[2]), ("INS0", "FF"), *DEVICES)
+        for profile, expected in ((None, ["FF", "AA", "BB"]), (insole_profile(), ["FF", "AA"])):
+            device = OrpheCoreInsole(profile, verbose=False, discover=fake_discover(*devices))
+            self.assertEqual([r.address for r in await device.scan()], expected)
+            everything = await device.scan(all_devices=True)
+            self.assertEqual([r.kind for r in everything[:2]], [None, None])
+
+    async def test_connect_skips_other_device_named_ins(self):
+        connected = []
+
+        def client_factory(target):
+            connected.append(target.address)
+            raise RuntimeError("stop after choosing the target")
+
+        device = OrpheCoreInsole(verbose=False, discover=fake_discover(OTHER_INS, ("INS0", "FF")),
+                                 client_factory=client_factory)
+        with self.assertRaises(RuntimeError):
+            await device.connect()
+        self.assertEqual(connected, ["FF"])
 
 
 if __name__ == "__main__":

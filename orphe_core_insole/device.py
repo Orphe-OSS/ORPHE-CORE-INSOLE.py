@@ -23,6 +23,7 @@ from .advertisement import (
     InsoleAdvertisement,
     advertisement_fields,
     advertises_orphe_service,
+    advertises_other_device,
     decode_insole_advertisement,
 )
 from .data import PressureData, StepCount
@@ -148,12 +149,14 @@ def advertised_device_kind(name: str | None, adv: Any) -> str | None:
 
     名前が INS で始まれば INSOLE、CR- を含めば CORE。名前で決まらなくても ORPHE の service UUID を
     アドバタイズしていれば CORE とみなす（JS SDK の選択ダイアログと同じ扱い）。
+    名前が INS で始まっても、ORPHE 以外の service UUID だけを載せて INSOLE の manufacturer data が
+    無ければ、同じ名前の別のデバイスとみなして None を返す。
     """
+    manufacturer_data, service_uuids = advertisement_fields(adv)
     if name is not None and name.startswith('INS'):
-        return 'insole'
+        return None if advertises_other_device(manufacturer_data, service_uuids) else 'insole'
     if name is not None and 'CR-' in name:
         return 'core'
-    _, service_uuids = advertisement_fields(adv)
     if advertises_orphe_service(service_uuids):
         return detect_device_kind(name)
     return None
@@ -292,10 +295,11 @@ class OrpheCoreInsole:
 
     def _is_target(self, name: str | None, kind: str | None) -> bool:
         """スキャン結果が、接続しようとしているプロファイルに合うか（名前か、ORPHE の service UUID で判定した種別）"""
+        if kind is None:
+            # ORPHE のデバイスでない（名前が合っても、アドバタイズから別のデバイスとわかったものを含む）
+            return False
         if self._requested_profile.matches_name(name):
             return True
-        if kind is None:
-            return False
         requested = self._requested_profile.kind
         return requested == 'auto' or requested == kind
 
