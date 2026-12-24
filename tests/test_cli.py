@@ -277,9 +277,26 @@ class TestCheck(CliCase):
         self.assertIn('[PASS] LED の明るさの書き込み', out)
         self.assertIn('[PASS] 歩行解析の購読', out)
 
+    def test_core_dorsal_mount_position_is_restored(self):
+        # 足背・左（lr = 2）の CORE。set_lr は 0 / 1 しか書けないので取付位置で往復し、2 に戻す
+        self.sim_options = {'state_overrides': {1: 2}}
+        code, out, _ = self.run_cli('check', '--device', 'core', '--duration', '0.2', '--write')
+        self.assertEqual(code, 0, out)
+        self.assertIn('[PASS] 左右（取付位置）の書き込み: 2 → 3', out)
+        self.assertEqual(self.clients[0].state[1], 2)
+
+    def test_waits_for_settings_to_be_read_back(self):
+        # 書き込み直後は前の値が返っても、読み直して反映を待つ
+        self.sim_options = {'stale_reads': 2}
+        code, out, _ = self.run_cli('check', '--device', 'core', '--duration', '0.2', '--write')
+        self.assertEqual(code, 0, out)
+        self.assertIn('[PASS] 角速度レンジの書き込み', out)
+        self.assertIn('[PASS] LED の明るさの書き込み', out)
+
     def test_fails_when_settings_are_not_applied(self):
         self.apply_writes = False
-        code, out, _ = self.run_cli('check', '--device', 'core', '--duration', '0.2', '--write')
+        with mock.patch.object(cli, 'SETTINGS_READ_BACK_TIMEOUT_SEC', 0.05):
+            code, out, _ = self.run_cli('check', '--device', 'core', '--duration', '0.2', '--write')
         self.assertEqual(code, 1)
         self.assertIn('[FAIL] 加速度レンジの書き込み', out)
 

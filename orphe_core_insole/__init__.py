@@ -24,7 +24,7 @@ from .data import (
     StepCount,
     StrideData,
 )
-from .device import EVENTS, OrpheCoreInsole, ScanResult, UnsupportedOperationError
+from .device import EVENTS, DeviceInformationEchoError, OrpheCoreInsole, ScanResult, UnsupportedOperationError
 from .fifo import FifoRecorder, FifoSample, FifoTiming
 from .firmware import (
     CORE_MODES,
@@ -126,6 +126,7 @@ __all__ = [
     'CoreDeviceInformation',
     'CoreProfile',
     'DeviceDateTime',
+    'DeviceInformationEchoError',
     'DeviceKind',
     'DeviceMode',
     'DeviceProfile',

@@ -48,6 +48,9 @@ EXPECTED_RATES = {
 # INSOLE の streaming mode と届くヘッダ
 INSOLE_MODE_HEADERS = {mode: spec.header for mode, spec in INSOLE_STREAMING_MODES.items()}
 DEFAULT_INSOLE_MODE = 4
+# check --write で書き込んだ値を読み直すときに待つ上限と間隔[s]（書き込み直後は前の値が返ることがある）
+SETTINGS_READ_BACK_TIMEOUT_SEC = 1.0
+SETTINGS_READ_BACK_INTERVAL_SEC = 0.1
 # SENSOR_VALUES のシリアル番号は 16 ビット
 SERIAL_NUMBER_MODULO = 65536
 
@@ -537,14 +540,27 @@ async def check_settings(runner: CheckRunner, device: OrpheCoreInsole, write: bo
         return
     di = await device.read_device_information()
 
+    async def read_until(expected: Any, read: Callable[[Any], Any]) -> Any:
+        """
+        書き込んだ値になるまで読み直す（書き込み直後は前の値が返ることがある）
+
+        SETTINGS_READ_BACK_TIMEOUT_SEC を過ぎたら、最後に読んだ値を返す。
+        """
+        deadline = time.monotonic() + SETTINGS_READ_BACK_TIMEOUT_SEC
+        while True:
+            value = read(await device.read_device_information())
+            if value == expected or time.monotonic() >= deadline:
+                return value
+            await asyncio.sleep(SETTINGS_READ_BACK_INTERVAL_SEC)
+
     async def round_trip(name: str, current: Any, new: Any, write: Callable[[Any], Any],
                          read: Callable[[Any], Any]) -> None:
         await write(new)
         try:
-            changed = read(await device.read_device_information())
+            changed = await read_until(new, read)
         finally:
             await write(current)
-        restored = read(await device.read_device_information())
+        restored = await read_until(current, read)
         runner.expect(changed == new and restored == current, name,
                       f"{current} → {new}（読み直し {changed}）→ {current}（読み直し {restored}）")
 
@@ -556,7 +572,9 @@ async def check_settings(runner: CheckRunner, device: OrpheCoreInsole, write: bo
                      device.set_gyro_range, lambda d: GYRO_RANGES[d.range.gyro])
 
     if device.kind == 'core':
-        await round_trip('左右（set_lr）の書き込み', di.lr, 0 if di.lr else 1, device.set_lr, lambda d: d.lr)
+        # CORE の lr は取付位置（0..3。bit0 が左右、bit1 が足底 / 足背）。set_lr は 0 / 1 しか書けないので、
+        # 足背（2 / 3）の個体も元に戻せる set_mount_position で左右だけを入れ替える
+        await round_trip('左右（取付位置）の書き込み', di.lr, di.lr ^ 1, device.set_mount_position, lambda d: d.lr)
         await round_trip('LED の明るさの書き込み', di.led, 255 if di.led < 128 else 0,
                          device.set_led_brightness, lambda d: d.led)
         await device.set_led(1, 0)
