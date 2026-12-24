@@ -62,6 +62,22 @@ def advertises_orphe_service(service_uuids: Iterable[str] | None) -> bool:
     return any(str(uuid).lower() == SERVICE_ORPHE_INFORMATION_UUID for uuid in service_uuids or ())
 
 
+def advertises_other_device(manufacturer_data: Mapping[int, bytes | bytearray] | None,
+                            service_uuids: Iterable[str] | None) -> bool:
+    """
+    アドバタイズから ORPHE 以外のデバイスとわかるか
+
+    INSOLE の manufacturer data も ORPHE の service UUID も無く、代わりに別の service UUID か
+    manufacturer data を載せているときに True。名前が INS で始まる別のデバイスを INSOLE と取り違えないために使う。
+    macOS ではスキャンのたびに service UUID が載ったり載らなかったりするので、どちらか一方で判断する。
+    どちらも無い（アドバタイズが読めない）ときは判断できないので False。
+    """
+    uuids = list(service_uuids or ())
+    if advertises_orphe_service(uuids) or decode_insole_advertisement(manufacturer_data) is not None:
+        return False
+    return bool(uuids) or bool(manufacturer_data)
+
+
 def advertisement_fields(adv: Any) -> tuple[Mapping[int, bytes] | None, list[str]]:
     """bleak の AdvertisementData から (manufacturer data, service UUID) を取り出す（無ければ空）"""
     manufacturer_data = getattr(adv, 'manufacturer_data', None)
