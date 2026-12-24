@@ -56,6 +56,17 @@ class TestCoreCompat(unittest.IsolatedAsyncioTestCase):
         await orphe.set_led_brightness(10)
         self.assertEqual(client.writes[-1][1][:3], bytes([1, client.state[1], 10]))
 
+    async def test_first_packet_reports_gap_from_zero(self):
+        # compat は公開版と同じく、直前のシリアル番号の初期値 0 と比べる
+        from helpers import build_packet_50
+        orphe, _ = await connect(orphe_core, [("CR-3", "AA")], 'core')
+        lost = []
+        orphe.set_lost_data_callback(lambda prev, cur: lost.append((prev, cur)))
+        await orphe.start_sensor_values_notification()
+        orphe.handle_sensor_values(build_packet_50(quat=(0, 0, 0, 0), gyro=(0, 0, 0), acc=(0, 0, 0), serial=10))
+        await orphe.stop_sensor_values_notification()
+        self.assertEqual(lost, [(0, 10)])
+
 
 if __name__ == "__main__":
     unittest.main()
