@@ -31,12 +31,24 @@ asyncio.run(main())
 ## インストール
 
 ```bash
-git clone <このリポジトリ>
-cd orphe-device-py
+git clone https://github.com/Orphe-OSS/ORPHE-CORE-INSOLE.py.git
+cd ORPHE-CORE-INSOLE.py
 pip install -e .                  # サンプルも動かすなら pip install -e ".[examples]"
 ```
 
 [uv](https://docs.astral.sh/uv/) を使う場合は `uv sync` でも入ります（uv は pip では入らないので、[別途インストール](https://docs.astral.sh/uv/getting-started/installation/)してください）。
+
+## ORPHE-CORE.py / ORPHE-INSOLE.py からの移行
+
+[ORPHE-CORE.py](https://github.com/Orphe-OSS/ORPHE-CORE.py) と [ORPHE-INSOLE.py](https://github.com/Orphe-OSS/ORPHE-INSOLE.py) は非推奨になります。既存のコードは、import を次のように変えると移行できます。
+
+```python
+# ORPHE-CORE.py: from orphe_core import Orphe
+from orphe_core_insole.compat.orphe_core import Orphe
+
+# ORPHE-INSOLE.py: from orphe_insole import Orphe
+from orphe_core_insole.compat.orphe_insole import Orphe
+```
 
 ## 開発
 
